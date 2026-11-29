@@ -26,6 +26,7 @@ test('parseClaudeOutput: fixed, needs_info, missing verdict, CLI error', () => {
   assert.equal(parseClaudeOutput(verdict({ status: 'merged' })).reason, 'bad_verdict');
   assert.equal(parseClaudeOutput(JSON.stringify({ subtype: 'error_max_budget_usd', is_error: true })).ok, false);
   assert.equal(parseClaudeOutput('garbage').reason, 'unparseable_cli_output');
+  assert.equal(parseClaudeOutput(JSON.stringify({ subtype: 'success', is_error: true, api_error: 'connection_failed' })).reason, 'connection_failed');
 });
 
 test('claudeArgs: no shell/web/MCP; user+project settings (corp proxy)', () => {

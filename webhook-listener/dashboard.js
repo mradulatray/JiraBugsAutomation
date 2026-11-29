@@ -59,11 +59,19 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     res.type('html').send(readFileSync(PAGE));
   });
 
+  // Newest usable verdict; a later failed run (API/budget error) must not hide an earlier fix.
   function agentResult(key) {
-    const f = latestFile(wsDir(key), 'agent-');
-    if (!f) return null;
-    const p = parseClaudeOutput(tail(f, 400_000));
-    return p.ok ? { status: p.status, summary: p.summary, details: p.details, question: p.question } : { error: p.reason };
+    const dir = wsDir(key);
+    if (!existsSync(dir)) return null;
+    const files = readdirSync(dir).filter((f) => f.startsWith('agent-')).map((f) => path.join(dir, f))
+      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+    let lastRunError = null;
+    for (const [i, f] of files.entries()) {
+      const p = parseClaudeOutput(tail(f, 400_000));
+      if (p.ok) return { status: p.status, summary: p.summary, details: p.details, question: p.question, lastRunError };
+      if (i === 0) lastRunError = p.reason;
+    }
+    return lastRunError ? { error: lastRunError } : null;
   }
 
   function view(job, { full = false } = {}) {

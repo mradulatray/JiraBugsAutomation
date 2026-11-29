@@ -176,7 +176,9 @@ function card(j) {
   }
   if (a && a.status === 'fixed') {
     const prev = j.running || j.state === 'QUEUED';
-    body += `<div class="box ${prev ? 'p' : 'a'}"><h3>${prev ? 'Previous attempt' : 'What Claude changed'}</h3><p><b>${esc(a.summary)}</b>${a.details ? '\n' + esc(a.details) : ''}</p></div>`;
+    body += `<div class="box ${prev ? 'p' : 'a'}"><h3>${prev ? 'Previous attempt' : 'What Claude changed'}</h3><p><b>${esc(a.summary)}</b>${a.details ? '\n' + esc(a.details) : ''}</p>${a.lastRunError ? `<p class="hint">A later Claude run failed (${esc(a.lastRunError)}); this is the last successful result.</p>` : ''}</div>`;
+  } else if (a && a.error && !j.running && j.state !== 'QUEUED') {
+    body += `<div class="box p"><h3>Last Claude run</h3><p>Failed: ${esc(a.error)}</p></div>`;
   }
   if (j.mrUrl) {
     body += `<div class="box a"><h3>Merge request</h3><p><a href="${esc(j.mrUrl)}" target="_blank" rel="noopener noreferrer">${esc(j.mrUrl)}</a>\nDraft — review, test, then mark ready and merge in GitLab.</p></div>`;

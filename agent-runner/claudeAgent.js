@@ -59,7 +59,11 @@ export function parseClaudeOutput(stdout) {
     return { ok: false, reason: 'unparseable_cli_output' };
   }
   const meta = { sessionId: envelope.session_id, costUsd: envelope.total_cost_usd, turns: envelope.num_turns };
-  if (envelope.is_error || envelope.subtype !== 'success') return { ok: false, reason: envelope.subtype || 'cli_error', ...meta };
+  if (envelope.is_error || envelope.subtype !== 'success') {
+    // API failures come back as is_error:true with subtype 'success' - don't report "success" as the reason
+    const reason = envelope.subtype && envelope.subtype !== 'success' ? envelope.subtype : envelope.api_error || 'cli_error';
+    return { ok: false, reason, ...meta };
+  }
 
   const text = String(envelope.result ?? '');
   const blocks = [...text.matchAll(/```json\s*([\s\S]*?)```/g)];
