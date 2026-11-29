@@ -4,14 +4,17 @@
 export const TRANSITIONS = Object.freeze({
   QUEUED: ['FETCHING', 'CANCELLED'],
   FETCHING: ['ANALYZING', 'NEEDS_INFO', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
-  ANALYZING: ['IMPLEMENTING', 'NEEDS_INFO', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
+  // CHANGES_REQUESTED: a review-fix run (re-queue mode 'review') that produced no change / asked a question.
+  ANALYZING: ['IMPLEMENTING', 'NEEDS_INFO', 'CHANGES_REQUESTED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   IMPLEMENTING: ['VALIDATING', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   VALIDATING: ['VALIDATED', 'PUSHING', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   // Compiled OK, committed locally, waiting for Phase 6 to push + open the Draft MR.
   VALIDATED: ['PUSHING', 'QUEUED', 'CANCELLED'],
   PUSHING: ['MR_DRAFT', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   MR_DRAFT: ['MERGED', 'CHANGES_REQUESTED', 'MR_CLOSED', 'QUEUED', 'CANCELLED'],
-  CHANGES_REQUESTED: ['IMPLEMENTING', 'MR_CLOSED', 'CANCELLED'],
+  // Set by the MR watcher (new unresolved review threads); QUEUED = review-fix run; MR_DRAFT = threads resolved.
+  CHANGES_REQUESTED: ['QUEUED', 'MR_DRAFT', 'MERGED', 'MR_CLOSED', 'CANCELLED'],
+  // Post-merge steps (Jira comment/transition, beta tag, cleanup) run while the job stays MERGED.
   MERGED: ['STAGING_PENDING', 'CANCELLED'],
   STAGING_PENDING: ['PIPELINE_RUNNING', 'CANCELLED'],
   PIPELINE_RUNNING: ['STAGING_DEPLOYED', 'PIPELINE_FAILED'],
@@ -28,7 +31,8 @@ export const TRANSITIONS = Object.freeze({
 export const STATES = Object.freeze(Object.keys(TRANSITIONS));
 
 // Finished for good: a new assignment of the same issue may start a new job.
-export const TERMINAL_STATES = Object.freeze(['CANCELLED', 'MR_CLOSED', 'STAGING_DEPLOYED']);
+// MERGED counts as finished: if the bug is reopened and re-assigned, a new job may start.
+export const TERMINAL_STATES = Object.freeze(['CANCELLED', 'MR_CLOSED', 'MERGED', 'STAGING_DEPLOYED']);
 
 // States where a process is doing work; after a crash/restart they become INTERRUPTED
 // and only resume when the user explicitly runs `ngauto resume`.

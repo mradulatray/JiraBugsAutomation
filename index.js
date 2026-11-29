@@ -14,6 +14,7 @@ import { run } from './agent-runner/exec.js';
 import { createWorkspace } from './agent-runner/workspace.js';
 import { createGitlabClient } from './gitlab-integration/gitlabClient.js';
 import { createPublisher } from './gitlab-integration/publisher.js';
+import { createMrWatcher } from './gitlab-integration/mrWatcher.js';
 
 const config = loadConfig();
 const logger = createLogger({ dir: config.paths.logs, level: config.logging.level, stdout: config.logging.stdout });
@@ -42,6 +43,7 @@ if (!config.jira.accountId) {
 let reconciler = null;
 let runner = null;
 let jira = null;
+let watcher = null;
 const notify = config.notifications?.channels?.includes('macos') ? createMacNotifier({ logger }) : () => {};
 if (!config.jira.baseUrl || !config.jira.email || !(await secrets.has('jira-api-token'))) {
   logger.warn('jira.client_disabled', { reason: 'needs jira.baseUrl, jira.email and the jira-api-token secret', effect: 'no polling; automation webhooks get 503' });
@@ -62,6 +64,11 @@ if (!config.jira.baseUrl || !config.jira.email || !(await secrets.has('jira-api-
       } else {
         const gitlab = createGitlabClient({ baseUrl: config.gitlab.baseUrl, projectPath: config.gitlab.projectPath, getToken: () => secrets.get('gitlab-token') });
         publisher = createPublisher({ config, gitlab, workspace, jira, logger, getToken: () => secrets.get('gitlab-token') });
+        // Follows each Draft MR: review threads, merge → Jira comment/status, beta tag, cleanup.
+        if (config.gitlab.watch?.enabled !== false) {
+          watcher = createMrWatcher({ config, gitlab, jira, jobStore, workspace, logger, notify, killSwitch });
+          watcher.start();
+        }
       }
       runner = createAgentRunner({ config, jobStore, jira, logger, killSwitch, notify, workspace, publisher });
       runner.start();
@@ -71,7 +78,7 @@ if (!config.jira.baseUrl || !config.jira.email || !(await secrets.has('jira-api-
 
 const app = createApp({
   config, logger, secrets, jobStore, killSwitch, reconciler,
-  extraRoutes: (a) => mountDashboard(a, { config, jobStore, jira, killSwitch, runner, logger, mrEnabled: Boolean(runner?.publishes) }),
+  extraRoutes: (a) => mountDashboard(a, { config, jobStore, jira, killSwitch, runner, watcher, logger, mrEnabled: Boolean(runner?.publishes) }),
 });
 const server = app.listen(config.server.port, config.server.host, () => {
   logger.info('service.started', { host: config.server.host, port: server.address().port, env: config.env, pid: process.pid, portal: `http://127.0.0.1:${server.address().port}/` });
@@ -88,6 +95,7 @@ function shutdown(reason, code = 0) {
   clearInterval(pruneTimer);
   reconciler?.stop();
   runner?.stop();
+  watcher?.stop();
   setTimeout(() => process.exit(code), 10_000).unref();
   server.close(() => {
     jobStore.close();

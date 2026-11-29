@@ -1,6 +1,6 @@
 // Git worktree per issue: the agent never touches the user's own checkout.
 // <workspaces>/<KEY>/repo  -> worktree on bugfix/<KEY>-<slug>, based on origin/<base>
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { childEnv } from './exec.js';
 
@@ -155,5 +155,40 @@ export function createWorkspace({ run, git = 'git' }) {
     return sha;
   }
 
-  return { prepare, changedFiles, checkAllowed, commitAll, diffStat, hasCommits, commitMessages, push, syncBuildTree };
+  /**
+   * Remove an issue's worktree and its local bugfix/ branch (never any other branch).
+   * Small records (TICKET.md, agent-*.json) stay; build logs are trimmed to their last 200 KB.
+   * Returns { removedWorktree, deletedBranch, branchKept? }.
+   */
+  async function cleanup({ repoPath, workspaceDir, branch }) {
+    const worktree = path.join(workspaceDir, 'repo');
+    const out = { removedWorktree: false, deletedBranch: false };
+    if (existsSync(worktree)) {
+      await sh(repoPath, ['worktree', 'remove', '--force', worktree]);
+      out.removedWorktree = true;
+    }
+    await sh(repoPath, ['worktree', 'prune']);
+    if (branch && /^bugfix\/[A-Z][A-Z0-9_]+-\d+(-[a-z0-9-]+)?$/.test(branch)) {
+      try {
+        await sh(repoPath, ['branch', '-D', branch]);
+        out.deletedBranch = true;
+      } catch (err) {
+        // e.g. the user has it checked out in their own clone, or it was already deleted
+        if (!/not found/.test(err.message)) out.branchKept = err.message.slice(0, 200);
+      }
+    }
+    if (existsSync(workspaceDir)) {
+      for (const f of readdirSync(workspaceDir).filter((n) => /^build-\d+\.log$/.test(n))) {
+        const p = path.join(workspaceDir, f);
+        const size = statSync(p).size;
+        if (size > 200_000) {
+          const buf = readFileSync(p);
+          writeFileSync(p, buf.subarray(size - 200_000));
+        }
+      }
+    }
+    return out;
+  }
+
+  return { prepare, changedFiles, checkAllowed, commitAll, diffStat, hasCommits, commitMessages, push, syncBuildTree, cleanup };
 }

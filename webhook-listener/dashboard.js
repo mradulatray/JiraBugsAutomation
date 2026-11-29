@@ -10,12 +10,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parseClaudeOutput } from '../agent-runner/claudeAgent.js';
 import { TRANSIENT_STATES } from '../queue/stateMachine.js';
+import { CLEANABLE_STATES, WATCHED_STATES } from '../gitlab-integration/mrWatcher.js';
 
 const execFileAsync = promisify(execFile);
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dashboard', 'index.html');
 const RETRYABLE = ['NEEDS_INFO', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'VALIDATED'];
-const CANCELLABLE = ['QUEUED', 'NEEDS_INFO', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'VALIDATED', 'MR_DRAFT'];
+const CANCELLABLE = ['QUEUED', 'NEEDS_INFO', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'VALIDATED', 'MR_DRAFT', 'CHANGES_REQUESTED'];
 // rebuild/publish reuse the existing fix (no Claude run); need a branch with commits in the worktree
 const REBUILDABLE = ['VALIDATION_FAILED', 'FAILED', 'INTERRUPTED', 'VALIDATED', 'MR_DRAFT'];
 const PUBLISHABLE = ['VALIDATED', 'FAILED', 'MR_DRAFT'];
@@ -32,7 +33,7 @@ function tail(file, maxBytes) {
   return buf.subarray(Math.max(0, buf.length - maxBytes)).toString('utf8');
 }
 
-export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner, logger, mrEnabled = false }) {
+export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner, watcher = null, logger, mrEnabled = false }) {
   const proxyHeader = config.server.trustProxyHeader;
   const base = config.gitlab.defaultTargetBranch;
   const wsDir = (key) => path.join(config.paths.workspaces, key);
@@ -68,7 +69,7 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     let lastRunError = null;
     for (const [i, f] of files.entries()) {
       const p = parseClaudeOutput(tail(f, 400_000));
-      if (p.ok) return { status: p.status, summary: p.summary, details: p.details, question: p.question, lastRunError };
+      if (p.ok) return { status: p.status, summary: p.summary, details: p.details, question: p.question, impact: p.impact ?? null, lastRunError };
       if (i === 0) lastRunError = p.reason;
     }
     return lastRunError ? { error: lastRunError } : null;
@@ -98,6 +99,19 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     const ticket = path.join(wsDir(job.issue_key), 'TICKET.md');
     if (existsSync(ticket)) v.title = /^## Summary\n+(.+)$/m.exec(readFileSync(ticket, 'utf8'))?.[1]?.slice(0, 200) ?? null;
     v.agent = agentResult(job.issue_key);
+    // MR follow-up (watcher): open review threads, post-merge steps
+    if (watcher && WATCHED_STATES.includes(job.state)) {
+      const rv = watcher.readReview(job.issue_key);
+      v.review = rv ? { updatedAt: rv.updatedAt, threads: rv.threads.slice(0, 20).map((t) => ({ file: t.file, line: t.line, notes: t.notes.slice(-3).map((n) => ({ author: n.author, body: n.body.slice(0, 500) })) })), count: rv.threads.length } : null;
+      v.canFixReview = hasFix && Boolean(job.mr_url) && (job.state === 'CHANGES_REQUESTED' || (v.review?.count ?? 0) > 0);
+    }
+    if (job.state === 'MERGED' && watcher) {
+      const pm = watcher.readPostMerge(job);
+      v.postMerge = { betaTag: pm.betaTag ?? null, mergeSha: pm.mergeSha ?? null, steps: pm.steps ?? {} };
+      v.canBeta = !pm.steps?.beta?.ok;
+      v.canRetryPostMerge = Object.values(pm.steps ?? {}).some((x) => !x.ok);
+    }
+    v.canCleanup = Boolean(watcher) && CLEANABLE_STATES.includes(job.state) && existsSync(path.join(wsDir(job.issue_key), 'repo'));
     if (full) {
       v.events = jobStore.jobEvents(job.id);
       v.ticket = existsSync(ticket) ? readFileSync(ticket, 'utf8').slice(0, 60_000) : null;
@@ -109,7 +123,7 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
   }
 
   r.get('/api/status', (req, res) => {
-    res.json({ killed: killSwitch.isActive(), runnerBusy: runner?.isBusy() ?? false, runnerEnabled: Boolean(runner), mrEnabled, counts: jobStore.countByState(), now: new Date().toISOString() });
+    res.json({ killed: killSwitch.isActive(), runnerBusy: runner?.isBusy() ?? false, runnerEnabled: Boolean(runner), mrEnabled, watcherEnabled: Boolean(watcher), betaAuto: Boolean(watcher?.betaAuto), counts: jobStore.countByState(), now: new Date().toISOString() });
   });
 
   r.get('/api/jobs', (req, res) => res.json(jobStore.listJobs(100).map((j) => view(j))));
@@ -131,7 +145,7 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     const repo = path.join(wsDir(job.issue_key), 'repo');
     if (!existsSync(repo)) return res.json({ diff: '' });
     const git = (args) => execFileAsync('git', args, { cwd: repo, maxBuffer: 4 * 1024 * 1024, timeout: 20_000 }).then((o) => o.stdout).catch(() => '');
-    const committed = await git(['diff', '--no-color', `origin/${base}...HEAD`]);
+    const committed = await git(['diff', '--no-color', `origin/${job.target_branch || base}...HEAD`]);
     const pending = await git(['diff', '--no-color', 'HEAD']);
     const diff = committed + (pending ? `\n# --- uncommitted changes ---\n${pending}` : '');
     res.json({ diff: diff.slice(0, 400_000), truncated: diff.length > 400_000 });
@@ -158,6 +172,35 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     const j = jobStore.transition(job.id, 'CANCELLED', { note: 'cancelled via portal' });
     logger.info('portal.cancel', { jobId: job.id, issueKey: job.issue_key });
     res.json(view(j));
+  }));
+
+  // MR follow-up actions (need the GitLab watcher)
+  const needWatcher = () => {
+    if (!watcher) throw new Error('MR watcher is off (needs the GitLab token and gitlab.watch.enabled)');
+  };
+  r.post('/api/jobs/:id/review', withJob(async (job, req, res) => {
+    needWatcher();
+    const text = String(req.body?.text ?? '').slice(0, 8000);
+    const j = await watcher.queueReviewFix(job, text);
+    logger.info('portal.review', { jobId: job.id, issueKey: job.issue_key, chars: text.length });
+    res.json(view(j));
+  }));
+  r.post('/api/jobs/:id/beta', withJob(async (job, req, res) => {
+    needWatcher();
+    const tag = await watcher.betaBuild(job);
+    logger.info('portal.beta', { jobId: job.id, issueKey: job.issue_key, tag });
+    res.json({ ...view(jobStore.getJob(job.id)), message: `Tag ${tag} created` });
+  }));
+  r.post('/api/jobs/:id/cleanup', withJob(async (job, req, res) => {
+    needWatcher();
+    const message = await watcher.cleanup(job);
+    logger.info('portal.cleanup', { jobId: job.id, issueKey: job.issue_key });
+    res.json({ ...view(jobStore.getJob(job.id)), message });
+  }));
+  r.post('/api/jobs/:id/postmerge', withJob(async (job, req, res) => {
+    needWatcher();
+    await watcher.retryPostMerge(job);
+    res.json(view(jobStore.getJob(job.id)));
   }));
 
   // Posts the answer to Jira as a comment (as you), then re-queues: the agent re-reads the ticket incl. comments.

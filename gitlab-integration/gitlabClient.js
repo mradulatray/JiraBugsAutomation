@@ -42,5 +42,28 @@ export function createGitlabClient({ baseUrl, projectPath, getToken, fetchImpl =
     findOpenMr: async (sourceBranch) => (await request('GET', `/projects/${project}/merge_requests`, { query: { state: 'opened', source_branch: sourceBranch } }))?.[0] ?? null,
     createMr: (mr) => request('POST', `/projects/${project}/merge_requests`, { body: mr }),
     updateMr: (iid, patch) => request('PUT', `/projects/${project}/merge_requests/${iid}`, { body: patch }),
+    getMr: (iid) => request('GET', `/projects/${project}/merge_requests/${Number(iid)}`),
+    /** All discussions (threads) on an MR, up to maxPages * 100. */
+    async mrDiscussions(iid, { maxPages = 5 } = {}) {
+      const out = [];
+      for (let page = 1; page <= maxPages; page++) {
+        const r = (await request('GET', `/projects/${project}/merge_requests/${Number(iid)}/discussions`, { query: { per_page: 100, page } })) ?? [];
+        out.push(...r);
+        if (r.length < 100) break;
+      }
+      return out;
+    },
+    createMrNote: (iid, body) => request('POST', `/projects/${project}/merge_requests/${Number(iid)}/notes`, { body: { body } }),
+    /** Tags whose name starts with `prefix` (GitLab `^` search), newest first. */
+    async listTags(prefix, { maxPages = 5 } = {}) {
+      const out = [];
+      for (let page = 1; page <= maxPages; page++) {
+        const r = (await request('GET', `/projects/${project}/repository/tags`, { query: { search: `^${prefix}`, per_page: 100, page, order_by: 'updated' } })) ?? [];
+        out.push(...r);
+        if (r.length < 100) break;
+      }
+      return out;
+    },
+    createTag: ({ name, ref, message }) => request('POST', `/projects/${project}/repository/tags`, { body: { tag_name: name, ref, message } }),
   };
 }

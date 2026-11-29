@@ -5,15 +5,18 @@
 // Phase 6 (optional `publisher`): VALIDATED → PUSHING → MR_DRAFT (push branch + GitLab Draft MR).
 // Re-queue modes (note on the QUEUED event): 'rebuild' = reuse the existing fix, only compile (+ publish);
 // 'publish' = only push + MR. Both skip Claude and keep the existing commit(s).
+// 'review' (queued by the MR watcher/portal) = Claude addresses the MR review threads in review-comments.md
+// on the existing branch, then compile + push (the open MR is updated) + a note on the MR.
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { childEnv, run as defaultRun } from './exec.js';
 import { createWorkspace } from './workspace.js';
-import { claudeArgs, initialPrompt, parseClaudeOutput, retryPrompt } from './claudeAgent.js';
+import { claudeArgs, formatImpact, initialPrompt, parseClaudeOutput, readFixResult, retryPrompt, reviewPrompt, saveFixResult } from './claudeAgent.js';
+import { BOT_MARK, nextAgentRun } from '../gitlab-integration/mrWatcher.js';
 import { writeTicket } from '../jira-integration/ticketBuilder.js';
 import { TRANSIENT_STATES } from '../queue/stateMachine.js';
 
-export const REQUEUE_MODES = ['rebuild', 'publish'];
+export const REQUEUE_MODES = ['rebuild', 'publish', 'review'];
 
 /** Compiler errors in the app's own sources (not Pods / build scripts). */
 export function codeErrors(log) {
@@ -49,6 +52,7 @@ export function createAgentRunner({
   let busy = false;
   let stopped = true;
   let ctrl = null;
+  const reviewRuns = new Map(); // job id -> Claude result of a review-fix run (for the MR note after publishing)
 
   const step = (job, to, extra = {}) => {
     const j = jobStore.transition(job.id, to, extra);
@@ -109,9 +113,10 @@ export function createAgentRunner({
     const worktreeDir = path.join(workspaceDir, 'repo');
     const mode = REQUEUE_MODES.find((m) => jobStore.jobEvents(queued.id).at(-1)?.note === m);
     if (mode) {
-      if (!queued.branch || !existsSync(worktreeDir) || !(await workspace.hasCommits(worktreeDir, base))) {
+      if (!queued.branch || !existsSync(worktreeDir) || !(await workspace.hasCommits(worktreeDir, queued.target_branch || base))) {
         return fail(step(queued, 'FETCHING', { note: mode }), `cannot ${mode}: no existing fix for this job (use retry instead)`);
       }
+      if (mode === 'review') return reviewFix(queued, { key, worktree: worktreeDir, workspaceDir, signal });
       let job = step(queued, 'FETCHING', { note: `${mode}: reusing existing fix on ${queued.branch}` });
       job = step(job, 'ANALYZING', { note: 'skipped' });
       job = step(job, 'IMPLEMENTING', { note: 'skipped' });
@@ -136,6 +141,7 @@ export function createAgentRunner({
 
     const c = await commitChanges({ job, worktree, message: `${key}: ${res.summary || 'automated fix'}\n\n${res.details}\n\nAutomated fix by ng-automation (Claude Code).\nJira: ${jira.browseUrl(key)}` });
     if (!c.ok) return c.empty ? needsInfo(job, 'Agent reported a fix but changed no files.') : fail(job, c.reason);
+    saveFixResult(workspaceDir, res);
     job = step(job, 'IMPLEMENTING', { note: res.summary });
 
     if (!config.validate?.enabled) {
@@ -147,7 +153,35 @@ export function createAgentRunner({
     return validate(job, { key, branch, worktree, workspaceDir, signal, sessionId: res.sessionId });
   }
 
-  async function validate(job, { key, branch, worktree, workspaceDir, signal, sessionId }) {
+  async function reviewFix(queued, { key, worktree, workspaceDir, signal }) {
+    let job = step(queued, 'FETCHING', { note: 'review: addressing MR comments' });
+    const reviewFile = path.join(workspaceDir, 'review-comments.md');
+    if (!existsSync(reviewFile)) return fail(job, 'review comments not found; use "Fix review comments" again');
+    const ticketFile = await writeTicket({ jira, config, issueKey: key });
+    const prompt = reviewPrompt({ ticketMarkdown: readFileSync(ticketFile, 'utf8'), reviewMarkdown: readFileSync(reviewFile, 'utf8'), appSubdir, diffStat: await workspace.diffStat(worktree, queued.target_branch || base) });
+    job = step(job, 'ANALYZING', { note: 'review fix' });
+    notify(`${key}: fixing review comments`, queued.branch);
+    const n = nextAgentRun(workspaceDir);
+    const res = await runClaude({ job, cwd: worktree, prompt, n, workspaceDir, signal });
+    if (!res.ok) return fail(job, `agent run failed: ${res.reason}`);
+    if (res.status === 'needs_info') return backToReview(job, res.question || 'Claude needs more information about the review comments.');
+    const c = await commitChanges({ job, worktree, message: `${key}: address review comments\n\n${res.summary}\n\n${res.details}\n\nAutomated fix by ng-automation (Claude Code).` });
+    if (!c.ok) return c.empty ? backToReview(job, `Claude made no code change. ${res.summary}: ${res.details}`) : fail(job, c.reason);
+    saveFixResult(workspaceDir, { ...res, impact: res.impact ?? readFixResult(workspaceDir)?.impact });
+    job = step(job, 'IMPLEMENTING', { note: res.summary });
+    reviewRuns.set(job.id, res);
+    if (!config.validate?.enabled) return done(step(job, 'VALIDATING', { note: 'compile check disabled' }), queued.branch, worktree);
+    return validate(step(job, 'VALIDATING'), { key, branch: queued.branch, worktree, workspaceDir, signal, sessionId: res.sessionId, agentOffset: n - 1 });
+  }
+
+  /** Review run without a code change: back to CHANGES_REQUESTED, Claude's answer goes onto the MR. */
+  async function backToReview(job, message) {
+    step(job, 'CHANGES_REQUESTED', { patch: { error: message.slice(0, 1000) } });
+    notify(`${job.issue_key}: review needs you`, message.slice(0, 120));
+    await publisher?.note(job, `${BOT_MARK}: no code change for the review comments.\n\n${message.slice(0, 3000)}`).catch((err) => logger.warn('job.mr_note_failed', { jobId: job.id, err }));
+  }
+
+  async function validate(job, { key, branch, worktree, workspaceDir, signal, sessionId, agentOffset = 0 }) {
     for (let attempt = 1; ; attempt++) {
       const b = await compile({ worktree, workspaceDir, n: attempt, signal });
       if (b.ok) return done(job, branch, worktree);
@@ -168,7 +202,7 @@ export function createAgentRunner({
         notify(`${key}: build failed`, 'Compile errors remain; see the build log.');
         return;
       }
-      const r = await runClaude({ job, cwd: worktree, prompt: retryPrompt({ buildLogTail: b.tail, attempt }), resumeSessionId: sessionId, n: attempt + 1, workspaceDir, signal });
+      const r = await runClaude({ job, cwd: worktree, prompt: retryPrompt({ buildLogTail: b.tail, attempt }), resumeSessionId: sessionId, n: agentOffset + attempt + 1, workspaceDir, signal });
       if (!r.ok || r.status !== 'fixed') {
         step(job, 'VALIDATION_FAILED', { patch: { error: `compile failed; agent could not fix it (${r.reason ?? r.status})` } });
         notify(`${key}: build failed`, 'Agent could not fix the compile errors.');
@@ -193,7 +227,7 @@ export function createAgentRunner({
   async function done(job, branch, worktree) {
     let stat = '';
     try {
-      stat = (await workspace.diffStat(worktree, base)).trim().split('\n').at(-1) ?? '';
+      stat = (await workspace.diffStat(worktree, job.target_branch || base)).trim().split('\n').at(-1) ?? '';
     } catch {}
     job = step(job, 'VALIDATED', { note: stat || null, patch: { error: null } });
     if (!publisher) {
@@ -207,11 +241,39 @@ export function createAgentRunner({
     job = step(job, 'PUSHING', { note: branch });
     try {
       const { mrUrl, created } = await publisher.publish({ job, worktree, branch });
-      step(job, 'MR_DRAFT', { note: created ? 'Draft MR created' : 'Draft MR updated', patch: { mr_url: mrUrl, error: null } });
+      job = step(job, 'MR_DRAFT', { note: created ? 'Draft MR created' : 'Draft MR updated', patch: { mr_url: mrUrl, error: null } });
       notify(`${job.issue_key}: Draft MR ready`, mrUrl);
+      if (created && config.jira.commentOnMr !== false) await mrReadyComment(job, branch, worktree, mrUrl);
+      const rv = reviewRuns.get(job.id);
+      reviewRuns.delete(job.id);
+      if (rv) {
+        await publisher.note(job, `${BOT_MARK}: pushed an update for the review comments.\n\n**${rv.summary}**\n\n${rv.details}`).catch((err) => logger.warn('job.mr_note_failed', { jobId: job.id, err }));
+      }
     } catch (err) {
       if (err?.aborted) throw err;
       fail(job, `push/MR failed: ${String(err?.message ?? err)}. Fix it, then use "Create MR".`);
+    }
+  }
+
+  /** Jira comment when a Draft MR is first opened: link, what changed, impact area for QA. Never fails the job. */
+  async function mrReadyComment(job, branch, worktree, mrUrl) {
+    try {
+      const r = readFixResult(path.dirname(worktree));
+      const impact = formatImpact(r?.impact);
+      const text = [
+        `Draft merge request ready for review: ${mrUrl}`,
+        `Branch: ${branch} → ${job.target_branch || base}`,
+        '',
+        r ? `What changed: ${r.summary}` : null,
+        r?.details || null,
+        ...(impact.length ? ['', 'Impact area:', ...impact] : []),
+        '',
+        `${BOT_MARK} (automated)`,
+      ].filter((l) => l !== null);
+      await jira.addComment(job.issue_key, text.join('\n'));
+      jobStore.update(job.id, {}, { note: 'Jira comment posted (Draft MR + impact area)' });
+    } catch (err) {
+      logger.warn('job.jira_comment_failed', { jobId: job.id, issueKey: job.issue_key, err });
     }
   }
 

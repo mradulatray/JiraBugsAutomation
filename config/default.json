@@ -46,7 +46,8 @@
     },
     "ticket": {
       "maxComments": 15
-    }
+    },
+    "commentOnMr": true
   },
   "gitlab": {
     "baseUrl": "https://gitlab.infoedge.com",
@@ -58,7 +59,28 @@
       "Release_Branch",
       "staging",
       "live"
-    ]
+    ],
+    "watch": {
+      "enabled": true,
+      "intervalSec": 180
+    }
+  },
+  "postMerge": {
+    "jiraComment": true,
+    "jiraTransition": "",
+    "jiraTransitionVia": [
+      "Start [In Dev]"
+    ],
+    "jiraResolution": "Fixed",
+    "workCategory": null,
+    "cleanup": true,
+    "betaBuild": {
+      "auto": false,
+      "marketingVersion": ""
+    }
+  },
+  "review": {
+    "autoFix": false
   },
   "repo": {
     "path": "",

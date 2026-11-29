@@ -5,8 +5,8 @@
 export const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/;
 
 export class JiraApiError extends Error {
-  constructor(status, path, { retryAfterSec } = {}) {
-    super(`Jira API ${status} for ${path}`);
+  constructor(status, path, { retryAfterSec, detail } = {}) {
+    super(`Jira API ${status} for ${path}${detail ? ` (${detail})` : ''}`);
     this.name = 'JiraApiError';
     this.status = status;
     this.retryAfterSec = retryAfterSec;
@@ -45,8 +45,18 @@ export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalT
 
     if (!res.ok) {
       const ra = Number(res.headers.get('retry-after'));
-      await res.body?.cancel().catch(() => {});
-      throw new JiraApiError(res.status, url.pathname, { retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : undefined });
+      // 400 = a workflow validator / field rule; its errorMessages (e.g. "Please update the Work Category")
+      // are what the user needs to see. Only that array, clipped - never the rest of the body.
+      let detail;
+      if (res.status === 400) {
+        try {
+          const m = JSON.parse((await res.text()).slice(0, 20_000)).errorMessages;
+          detail = Array.isArray(m) ? m.filter((x) => typeof x === 'string').join('; ').slice(0, 200) || undefined : undefined;
+        } catch {}
+      } else {
+        await res.body?.cancel().catch(() => {});
+      }
+      throw new JiraApiError(res.status, url.pathname, { retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : undefined, detail });
     }
     const len = Number(res.headers.get('content-length'));
     if (len > maxBytes) {
@@ -112,5 +122,64 @@ export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalT
     return request('POST', `/rest/api/3/issue/${key}/comment`, { body: { body: { type: 'doc', version: 1, content } } });
   }
 
-  return { searchIssues, getIssue, getChangelog, getComments, addComment, myself, browseUrl: (key) => new URL(`/browse/${key}`, origin).href };
+  /** Workflow transitions available for the issue right now ({ id, name, to: { name }, fields }). */
+  async function getTransitions(key) {
+    assertIssueKey(key);
+    return (await request('GET', `/rest/api/3/issue/${key}/transitions`, { query: { expand: 'transitions.fields' } }))?.transitions ?? [];
+  }
+
+  const lc = (s) => String(s ?? '').trim().toLowerCase();
+
+  /**
+   * Moves the issue to status `target` (case-insensitive). If the direct transition is missing, or needs a
+   * Resolution that it does not offer (e.g. Open → Resolved has no "Fixed"), it first walks through the
+   * `via` statuses in order (e.g. "Start [In Dev]"). Sets `resolution` when a transition requires one.
+   * Returns { done, from, to, path } or throws listing what is available.
+   */
+  async function transitionTo(key, target, { via = [], resolution = '' } = {}) {
+    if (!lc(target)) throw new Error('No target status given');
+    const status = async () => (await getIssue(key, { fields: ['status'] }))?.fields?.status?.name;
+    const first = await status();
+    const path = [];
+    for (let hop = 0; hop < 5; hop++) {
+      const from = hop === 0 ? first : await status();
+      if (lc(from) === lc(target)) return { done: path.length > 0, from: first, to: from, path };
+      const list = await getTransitions(key);
+      const usable = (t) => {
+        const f = t.fields?.resolution;
+        if (!f?.required) return { ok: true, fields: undefined };
+        const v = (f.allowedValues ?? []).find((x) => lc(x.name) === lc(resolution));
+        return v ? { ok: true, fields: { resolution: { id: String(v.id) } } } : { ok: false };
+      };
+      const direct = list.find((t) => lc(t.to?.name) === lc(target)) ?? list.find((t) => lc(t.name) === lc(target));
+      let pick = direct && usable(direct).ok ? direct : null;
+      if (!pick) pick = via.map((v) => list.find((t) => lc(t.to?.name) === lc(v) && lc(v) !== lc(from))).find((t) => t && usable(t).ok) ?? null;
+      if (!pick) {
+        const why = direct ? `"${direct.to?.name}" needs a Resolution; "${resolution || '(none set)'}" is not offered (${(direct.fields?.resolution?.allowedValues ?? []).map((x) => x.name).join(', ')})` : 'no such transition';
+        throw new Error(`Cannot move ${key} from "${from}" to "${target}": ${why}. Available: ${list.map((t) => t.to?.name ?? t.name).join(', ') || 'none'}`);
+      }
+      const body = { transition: { id: String(pick.id) } };
+      const fields = usable(pick).fields;
+      if (fields) body.fields = fields;
+      await request('POST', `/rest/api/3/issue/${key}/transitions`, { body });
+      path.push(pick.to?.name ?? pick.name);
+    }
+    throw new Error(`Gave up moving ${key} to "${target}" after ${path.join(' → ')}`);
+  }
+
+  /**
+   * Sets a select / cascading-select field only when it is empty. `value` = { value, child? }.
+   * Returns { set: boolean, current }. Fails with Jira's message if the field is not on the edit screen.
+   */
+  async function setOptionIfEmpty(key, fieldId, { value, child } = {}) {
+    assertIssueKey(key);
+    if (!/^customfield_\d+$/.test(String(fieldId)) || !value) throw new Error('setOptionIfEmpty needs a customfield id and a value');
+    const cur = (await getIssue(key, { fields: [fieldId] }))?.fields?.[fieldId];
+    if (cur?.value) return { set: false, current: cur.child?.value ? `${cur.value} / ${cur.child.value}` : cur.value };
+    const option = child ? { value, child: { value: child } } : { value };
+    await request('PUT', `/rest/api/3/issue/${key}`, { query: { notifyUsers: false }, body: { fields: { [fieldId]: option } } });
+    return { set: true, current: child ? `${value} / ${child}` : value };
+  }
+
+  return { searchIssues, getIssue, getChangelog, getComments, addComment, getTransitions, transitionTo, setOptionIfEmpty, myself, browseUrl: (key) => new URL(`/browse/${key}`, origin).href };
 }

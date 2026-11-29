@@ -13,7 +13,25 @@ Lives outside the iOS repo on purpose: the agent never sees or edits its own gua
 | 4 | Jira REST fetch, TICKET.md builder, reconciler (polling) | ✅ done |
 | 5 | Agent runner: worktree, headless Claude fix, commit, xcodebuild check, macOS notifications | ✅ done |
 | 6 | Push branch + GitLab Draft MR (VALIDATED → PUSHING → MR_DRAFT); needs `gitlab-token` | ✅ done |
-| 7–10 | Jira comment, Jenkins beta1 build, E2E | pending |
+| 7–10 | MR watcher: review threads → Claude fix, merge → Jira comment/status, beta1 tag, cleanup | ✅ done |
+
+### After the Draft MR (`gitlab-integration/mrWatcher.js`, every `gitlab.watch.intervalSec` = 180 s)
+
+```
+MR_DRAFT ⇄ CHANGES_REQUESTED   unresolved review threads (new ones flip it; all resolved flips back)
+           └─ "Fix review comments" (portal) or review.autoFix → QUEUED (mode review): Claude edits the
+              same branch → build → push (MR updated, stays Ready if a human marked it so) → MR note
+MR merged → MERGED, then each step once (retried ≤ 5×, "Retry failed steps" in the portal):
+   beta        postMerge.betaBuild.auto (default off; portal button "Start debug build"): next free
+               vX.Y.N-beta1 tag on the merge commit → Jenkins archive_debug + Firebase
+   comment     postMerge.jiraComment (on): Jira comment with MR link, change, merge commit, tag
+   transition  postMerge.jiraTransition ("" = off, e.g. "Resolved"): move the Jira issue
+   cleanup     postMerge.cleanup (on): remove ~/.ngauto/workspaces/<KEY>/repo + local bugfix/ branch
+MR closed → MR_CLOSED (+ cleanup)
+```
+X.Y of the beta tag = `postMerge.betaBuild.marketingVersion`, else the newest release tag's version;
+N = highest build number of X.Y across beta1/alpha1/rc1 tags + 1. Portal "Clean up" also works for
+cancelled/failed jobs. MERGED is terminal: a re-assigned bug starts a new job.
 
 Jobs are enqueued (state `QUEUED`) by the webhook **or** the poller. The agent runner (in the same
 service) takes one job at a time:

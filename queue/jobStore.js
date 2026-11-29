@@ -5,7 +5,9 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { canTransition, TERMINAL_STATES, TRANSIENT_STATES } from './stateMachine.js';
 
-const PATCHABLE = new Set(['branch', 'target_branch', 'mr_url', 'error', 'agent_pid']);
+const PATCHABLE = new Set(['branch', 'target_branch', 'mr_url', 'error', 'agent_pid', 'review_note_id', 'post_merge']);
+// Columns added after the first release (ALTER TABLE on open; existing DBs keep their data).
+const ADDED_COLUMNS = { review_note_id: 'INTEGER', post_merge: 'TEXT' };
 const inList = (arr) => arr.map((s) => `'${s}'`).join(',');
 
 export function openJobStore(dbPath) {
@@ -46,6 +48,8 @@ export function openJobStore(dbPath) {
       received_at TEXT NOT NULL
     );
   `);
+  const have = new Set(db.prepare('PRAGMA table_info(jobs)').all().map((c) => c.name));
+  for (const [col, type] of Object.entries(ADDED_COLUMNS)) if (!have.has(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${type}`);
 
   const stmt = {
     insertDelivery: db.prepare('INSERT OR IGNORE INTO deliveries (delivery_id, received_at) VALUES (?, ?)'),
@@ -60,6 +64,7 @@ export function openJobStore(dbPath) {
     transient: db.prepare(`SELECT * FROM jobs WHERE state IN (${inList(TRANSIENT_STATES)})`),
     countByState: db.prepare('SELECT state, COUNT(*) AS n FROM jobs GROUP BY state'),
     nextQueued: db.prepare(`SELECT * FROM jobs WHERE state = 'QUEUED' ORDER BY id LIMIT 1`),
+    patchOnly: (cols) => db.prepare(`UPDATE jobs SET ${cols.map((c) => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ?`),
   };
 
   const nowIso = () => new Date().toISOString();
@@ -119,6 +124,23 @@ export function openJobStore(dbPath) {
     });
   }
 
+  /** Patch fields without a state change (watcher bookkeeping). Optionally records a history note. */
+  function update(jobId, patch, { note = null } = {}) {
+    return tx(() => {
+      const job = stmt.byId.get(jobId);
+      if (!job) throw new Error(`Job ${jobId} not found`);
+      const cols = Object.keys(patch);
+      for (const k of cols) if (!PATCHABLE.has(k)) throw new Error(`Field ${k} is not patchable`);
+      if (cols.length) stmt.patchOnly(cols).run(...cols.map((k) => patch[k]), nowIso(), jobId);
+      if (note) stmt.insertEvent.run(jobId, job.state, job.state, note, nowIso());
+      return stmt.byId.get(jobId);
+    });
+  }
+
+  function listByStates(states) {
+    return db.prepare(`SELECT * FROM jobs WHERE state IN (${inList(states)}) ORDER BY id`).all();
+  }
+
   /** On boot: anything that was mid-flight is marked INTERRUPTED (never auto-resumed). */
   function recoverInterrupted() {
     return stmt.transient.all().map((job) => transition(job.id, 'INTERRUPTED', { note: 'service restarted during processing' }));
@@ -129,6 +151,8 @@ export function openJobStore(dbPath) {
     pruneDeliveries,
     enqueue,
     transition,
+    update,
+    listByStates,
     recoverInterrupted,
     getJob: (id) => stmt.byId.get(id),
     listJobs: (limit = 20) => stmt.list.all(limit),
