@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import path from 'node:path';
 import { mrIid } from './publisher.js';
 import { formatImpact, readFixResult } from '../agent-runner/claudeAgent.js';
+import { jiraRiskLines, readAnalysis } from '../agent-runner/report.js';
 import { TERMINAL_STATES } from '../queue/stateMachine.js';
 
 export const BOT_MARK = '🤖 ngauto';
@@ -108,7 +109,8 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
     }
   }
 
-  const enabledSteps = () => [beta.auto && 'beta', pm.jiraComment && 'comment', pm.jiraTransition && 'transition', pm.cleanup && 'cleanup'].filter(Boolean);
+  const memoryOn = Boolean(config.agents?.enabled);
+  const enabledSteps = () => [beta.auto && 'beta', pm.jiraComment && 'comment', pm.jiraTransition && 'transition', memoryOn && 'memory', pm.cleanup && 'cleanup'].filter(Boolean);
   const pendingSteps = (s) => enabledSteps().filter((n) => !s.steps?.[n]?.ok && (s.steps?.[n]?.tries ?? 0) < MAX_TRIES);
 
   // ---- open MR -------------------------------------------------------------------------
@@ -128,6 +130,13 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
     if (mr.state === 'closed') {
       const j = step(fresh, 'MR_CLOSED', { note: `MR !${iid} closed without merge` });
       notify(`${job.issue_key}: MR closed`, `MR !${iid} was closed without merging`);
+      if (memoryOn) {
+        try {
+          jobStore.update(j.id, {}, { note: remember(j, 'failed_approach') });
+        } catch (err) {
+          logger.warn('watch.memory_failed', { jobId: j.id, err });
+        }
+      }
       if (pm.cleanup) await cleanup(j).catch((err) => logger.warn('watch.cleanup_failed', { jobId: j.id, err }));
       return;
     }
@@ -199,7 +208,27 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
         return prefix + (r.done ? `Jira status: ${[r.from, ...r.path].join(' → ')}` : `Jira status already ${r.to}`);
       });
     }
+    if (todo.includes('memory')) await doStep(job, s, 'memory', () => remember(job, 'fix', s));
     if (todo.includes('cleanup')) await doStep(job, s, 'cleanup', () => cleanupWork(job));
+  }
+
+  /** Memory: merged fix = verified knowledge; MR closed unmerged = failed approach (unverified). Once per job. */
+  function remember(job, kind, s = {}) {
+    if (jobStore.hasKnowledge(kind, job.id)) return 'Memory already recorded';
+    const ws = wsDir(job.issue_key);
+    const r = readFixResult(ws);
+    const a = readAnalysis(ws);
+    const risk = a?.risk?.output;
+    jobStore.addKnowledge({
+      kind,
+      issueKey: job.issue_key,
+      title: `${job.issue_key}: ${r?.summary ?? String(s.mrTitle ?? '').replace(/^Draft:\s*/, '')}`,
+      body: [a?.investigator?.rootCause ? `Root cause: ${a.investigator.rootCause}` : null, r?.details, risk ? `Risk ${risk.riskLevel}: ${risk.justification}` : null, kind === 'failed_approach' ? 'MR was closed without merging - this approach was rejected.' : null].filter(Boolean).join('\n'),
+      files: a?.files ?? [],
+      sourceJob: job.id,
+      verified: kind === 'fix',
+    });
+    return kind === 'fix' ? 'Fix stored in memory' : 'Rejected approach stored in memory';
   }
 
   async function createBeta(job, s) {
@@ -229,6 +258,8 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
       `Branch: ${job.branch} (merge commit ${String(s.mergeSha ?? '').slice(0, 9)})`,
       s.betaTag ? `Debug build: tag ${s.betaTag} (Jenkins → Firebase App Distribution)` : null,
       ...(() => {
+        const risk = jiraRiskLines(readAnalysis(wsDir(job.issue_key)));
+        if (risk.length) return ['', 'Risk and impact area (please retest):', ...risk];
         const impact = formatImpact(readFixResult(wsDir(job.issue_key))?.impact);
         return impact.length ? ['', 'Impact area (please retest):', ...impact] : [];
       })(),

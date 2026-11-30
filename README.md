@@ -14,6 +14,31 @@ Lives outside the iOS repo on purpose: the agent never sees or edits its own gua
 | 5 | Agent runner: worktree, headless Claude fix, commit, xcodebuild check, macOS notifications | ✅ done |
 | 6 | Push branch + GitLab Draft MR (VALIDATED → PUSHING → MR_DRAFT); needs `gitlab-token` | ✅ done |
 | 7–10 | MR watcher: review threads → Claude fix, merge → Jira comment/status, beta1 tag, cleanup | ✅ done |
+| 11 | Multi-agent: investigator, reviewer loop, risk/impact, security, QA tests, memory, health, MR analysis | ✅ done |
+
+### Multi-agent pipeline (`agents.enabled`, default on)
+
+```
+ANALYZING   memory search → Investigator (read-only: requirement, root cause, plan; may stop with NEEDS_INFO)
+            → Developer (mandatory, edits)                                           → commit → build (+fix loop)
+REVIEWING   Reviewer/Challenger (read-only) ⇄ Developer, ≤ agents.reviewer.maxRounds, rebuild each round
+            → Risk ∥ Security (read-only, parallel, independent)
+            → QA: impact-selected XCTests (whole target for HIGH/CRITICAL) on the simulator; on failure the same
+              tests on the base commit = proof (pre-existing vs regression); regression → Developer, ≤ qa.maxFixAttempts
+            → analysis.json
+MR_DRAFT    MR description risk summary + 16-section analysis comment (once per commit) + Jira comment with risk
+MERGED      … + verified fix stored in memory; MR closed → rejected approach stored
+```
+
+- Agents live in `agents/<name>/` (`SKILL.md` = prompt, `POLICY.md`, `CONTRACT.json`); see `agents/README.md`.
+- Optional agents degrade gracefully: a failure is recorded and the report says what did not run. A
+  security-sensitive change (`agents.security.sensitivePaths`) whose Security run failed is flagged
+  **SECURITY REVIEW REQUIRED** on the MR, in Jira and in the portal.
+- Every attempt is audited in `agent_runs` (portal: job → Details → Agents; **Agents** tab = health: success
+  rate, failures, retries, time, cost). Evidence per job: `~/.ngauto/workspaces/<KEY>/evidence/`.
+- Human approval gateway: nothing is ever approved or merged by the service; your GitLab merge is the approval.
+- Cost: roughly 4–7 Claude runs per bug instead of 1. Turn single agents off with `agents.<name>.enabled: false`,
+  everything with `agents.enabled: false` (previous single-run behaviour).
 
 ### After the Draft MR (`gitlab-integration/mrWatcher.js`, every `gitlab.watch.intervalSec` = 180 s)
 

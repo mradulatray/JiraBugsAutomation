@@ -1,0 +1,16 @@
+{
+  "agent": "release",
+  "mandatory": true,
+  "readOnly": false,
+  "tools": [
+    "git push (bugfix/*)",
+    "GitLab API",
+    "Jira API"
+  ],
+  "defaults": {},
+  "output": {
+    "required": [
+      "mrUrl"
+    ]
+  }
+}

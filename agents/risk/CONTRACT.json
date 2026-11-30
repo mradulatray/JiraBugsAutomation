@@ -1,0 +1,30 @@
+{
+  "agent": "risk",
+  "mandatory": false,
+  "readOnly": true,
+  "tools": [
+    "Read",
+    "Glob",
+    "Grep"
+  ],
+  "defaults": {
+    "timeoutMin": 15,
+    "retries": 1,
+    "maxBudgetUsd": 3
+  },
+  "output": {
+    "required": [
+      "riskLevel",
+      "justification",
+      "direct"
+    ],
+    "enums": {
+      "riskLevel": [
+        "LOW",
+        "MEDIUM",
+        "HIGH",
+        "CRITICAL"
+      ]
+    }
+  }
+}

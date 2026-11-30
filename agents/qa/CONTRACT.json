@@ -1,0 +1,40 @@
+{
+  "agent": "qa",
+  "mandatory": false,
+  "readOnly": true,
+  "tools": [
+    "xcodebuild test"
+  ],
+  "defaults": {
+    "timeoutMin": 30,
+    "maxClasses": 6,
+    "maxFixAttempts": 1
+  },
+  "output": {
+    "required": [
+      "executed",
+      "notExecuted"
+    ],
+    "shape": {
+      "executed": [
+        {
+          "test": "Target/Class/testName",
+          "result": "passed|failed"
+        }
+      ],
+      "notExecuted": [
+        {
+          "what": "...",
+          "reason": "..."
+        }
+      ],
+      "regression": "bool",
+      "preExisting": [
+        "test"
+      ],
+      "selected": [
+        "Target/Class"
+      ]
+    }
+  }
+}

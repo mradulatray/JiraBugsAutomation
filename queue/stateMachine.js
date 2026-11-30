@@ -7,7 +7,9 @@ export const TRANSITIONS = Object.freeze({
   // CHANGES_REQUESTED: a review-fix run (re-queue mode 'review') that produced no change / asked a question.
   ANALYZING: ['IMPLEMENTING', 'NEEDS_INFO', 'CHANGES_REQUESTED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   IMPLEMENTING: ['VALIDATING', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
-  VALIDATING: ['VALIDATED', 'PUSHING', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
+  VALIDATING: ['VALIDATED', 'REVIEWING', 'PUSHING', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
+  // Multi-agent analysis after a green build: reviewer ⇄ developer loop, then risk/impact, security, QA tests.
+  REVIEWING: ['VALIDATED', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   // Compiled OK, committed locally, waiting for Phase 6 to push + open the Draft MR.
   VALIDATED: ['PUSHING', 'QUEUED', 'CANCELLED'],
   PUSHING: ['MR_DRAFT', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
@@ -36,7 +38,7 @@ export const TERMINAL_STATES = Object.freeze(['CANCELLED', 'MR_CLOSED', 'MERGED'
 
 // States where a process is doing work; after a crash/restart they become INTERRUPTED
 // and only resume when the user explicitly runs `ngauto resume`.
-export const TRANSIENT_STATES = Object.freeze(['FETCHING', 'ANALYZING', 'IMPLEMENTING', 'VALIDATING', 'PUSHING']);
+export const TRANSIENT_STATES = Object.freeze(['FETCHING', 'ANALYZING', 'IMPLEMENTING', 'VALIDATING', 'REVIEWING', 'PUSHING']);
 
 export function canTransition(from, to) {
   return Boolean(TRANSITIONS[from]?.includes(to));

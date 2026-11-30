@@ -7,7 +7,15 @@
 // 'publish' = only push + MR. Both skip Claude and keep the existing commit(s).
 // 'review' (queued by the MR watcher/portal) = Claude addresses the MR review threads in review-comments.md
 // on the existing branch, then compile + push (the open MR is updated) + a note on the MR.
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+//
+// Multi-agent mode (config.agents.enabled): this file is the Orchestrator.
+//   ANALYZING:  Investigator (read-only plan, optional) → Developer (mandatory)
+//   REVIEWING:  Reviewer ⇄ Developer (≤ maxRounds, rebuild each round) → Risk ∥ Security → QA (xcodebuild test,
+//               baseline proof on failure, bounded regression fix) → analysis.json
+//   MR_DRAFT:   16-section analysis comment on the MR (once per commit) + risk in the description and Jira comment.
+// Optional agents degrade gracefully (recorded as failed, the report says what did not run); only the Developer
+// and the build are mandatory. Every attempt is audited in agent_runs.
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { childEnv, run as defaultRun } from './exec.js';
 import { createWorkspace } from './workspace.js';
@@ -15,6 +23,14 @@ import { claudeArgs, formatImpact, initialPrompt, parseClaudeOutput, readFixResu
 import { BOT_MARK, nextAgentRun } from '../gitlab-integration/mrWatcher.js';
 import { writeTicket } from '../jira-integration/ticketBuilder.js';
 import { TRANSIENT_STATES } from '../queue/stateMachine.js';
+import { createAgents, readEvidence } from './agents.js';
+import { developerPrompt, investigatorPrompt, reviewerPrompt, reviewFeedbackPrompt, riskPrompt, securityPrompt, testFailurePrompt, ticketTitle } from './context.js';
+import { formatMemory, searchKnowledge } from './knowledge.js';
+import { createQaRunner, discoverTests, selectTests } from './qa.js';
+import { buildMrReport, jiraRiskLines, readAnalysis, REPORT_MARK } from './report.js';
+
+const DEFAULT_SENSITIVE = ['(?i)auth', '(?i)login', '(?i)session', '(?i)token', '(?i)keychain', '(?i)password', '(?i)payment', '(?i)deeplink', '(?i)universallink', '(?i)webview', '(?i)network', '(?i)api(client|manager|service)', 'Info\\.plist$'];
+const toRegex = (p) => (p.startsWith('(?i)') ? new RegExp(p.slice(4), 'i') : new RegExp(p));
 
 export const REQUEUE_MODES = ['rebuild', 'publish', 'review'];
 
@@ -44,7 +60,10 @@ export function createAgentRunner({
   workspace = createWorkspace({ run }),
   setTimer = setInterval,
   clearTimer = clearInterval,
+  agents = createAgents({ config, run, jobStore, logger }),
+  qaRunner = config.qa?.enabled ? createQaRunner({ config, run }) : null,
 }) {
+  const multiAgent = Boolean(config.agents?.enabled);
   const agent = config.agent;
   const base = config.gitlab.defaultTargetBranch;
   const appSubdir = config.repo.appSubdir;
@@ -61,6 +80,7 @@ export function createAgentRunner({
   };
 
   async function runClaude({ job, cwd, prompt, resumeSessionId, n, workspaceDir, signal }) {
+    const runId = jobStore.startAgentRun(job.id, 'developer', 1);
     const r = await run(agent.claudePath, claudeArgs({ model: agent.model || undefined, maxBudgetUsd: agent.maxBudgetUsd, resumeSessionId }), {
       cwd,
       input: prompt,
@@ -71,9 +91,16 @@ export function createAgentRunner({
       // this makes Claude Code abort and retry a silent request after 5 minutes.
       env: childEnv({ API_TIMEOUT_MS: String(agent.apiTimeoutMs ?? 300_000) }),
     });
-    if (r.aborted) throw Object.assign(new Error('aborted'), { aborted: true });
-    if (r.timedOut) return { ok: false, reason: `agent_timeout_${agent.timeoutMin}m` };
+    if (r.aborted) {
+      jobStore.finishAgentRun(runId, { status: 'failed', error: 'aborted' });
+      throw Object.assign(new Error('aborted'), { aborted: true });
+    }
+    if (r.timedOut) {
+      jobStore.finishAgentRun(runId, { status: 'failed', error: `timeout_${agent.timeoutMin}m` });
+      return { ok: false, reason: `agent_timeout_${agent.timeoutMin}m` };
+    }
     const parsed = parseClaudeOutput(r.stdout);
+    jobStore.finishAgentRun(runId, { status: parsed.ok ? 'succeeded' : 'failed', error: parsed.ok ? null : parsed.reason, costUsd: parsed.costUsd, summary: parsed.ok ? `${parsed.status}: ${parsed.summary}` : null });
     logger.info('agent.finished', { jobId: job.id, issueKey: job.issue_key, run: n, ok: parsed.ok, status: parsed.status, reason: parsed.reason, costUsd: parsed.costUsd, turns: parsed.turns, exit: r.code });
     return parsed;
   }
@@ -135,7 +162,17 @@ export function createAgentRunner({
 
     job = step(job, 'ANALYZING', { patch: { branch, target_branch: base }, note: branch });
     notify(`${key}: fixing`, `Claude is working on ${branch}`);
-    const res = await runClaude({ job, cwd: worktree, prompt: initialPrompt({ ticketMarkdown, appSubdir }), n: 1, workspaceDir, signal });
+    let memory = '';
+    let inv = null;
+    if (multiAgent) {
+      memory = formatMemory(searchKnowledge(jobStore.listKnowledge(), { text: `${issue?.fields?.summary ?? ''}\n${ticketMarkdown}`, exclude: null }));
+      const r = await agents.invoke('investigator', { job, cwd: worktree, prompt: investigatorPrompt({ ticketMarkdown, memory, appSubdir }), workspaceDir, signal });
+      if (r.status === 'ok') {
+        inv = r.output;
+        if (inv.status === 'needs_info' && String(inv.question ?? '').trim()) return needsInfo(job, inv.question);
+      }
+    }
+    const res = await runClaude({ job, cwd: worktree, prompt: multiAgent ? developerPrompt({ ticketMarkdown, appSubdir, inv, memory }) : initialPrompt({ ticketMarkdown, appSubdir }), n: 1, workspaceDir, signal });
     if (!res.ok) return fail(job, `agent run failed: ${res.reason}`);
     if (res.status === 'needs_info') return needsInfo(job, res.question || 'Agent needs more information (no question given).');
 
@@ -146,7 +183,7 @@ export function createAgentRunner({
 
     if (!config.validate?.enabled) {
       job = step(job, 'VALIDATING', { note: 'compile check disabled' });
-      return done(job, branch, worktree);
+      return done(job, branch, worktree, { key, workspaceDir, signal, sessionId: res.sessionId });
     }
 
     job = step(job, 'VALIDATING');
@@ -170,7 +207,7 @@ export function createAgentRunner({
     saveFixResult(workspaceDir, { ...res, impact: res.impact ?? readFixResult(workspaceDir)?.impact });
     job = step(job, 'IMPLEMENTING', { note: res.summary });
     reviewRuns.set(job.id, res);
-    if (!config.validate?.enabled) return done(step(job, 'VALIDATING', { note: 'compile check disabled' }), queued.branch, worktree);
+    if (!config.validate?.enabled) return done(step(job, 'VALIDATING', { note: 'compile check disabled' }), queued.branch, worktree, { key, workspaceDir, signal, sessionId: res.sessionId });
     return validate(step(job, 'VALIDATING'), { key, branch: queued.branch, worktree, workspaceDir, signal, sessionId: res.sessionId, agentOffset: n - 1 });
   }
 
@@ -184,7 +221,7 @@ export function createAgentRunner({
   async function validate(job, { key, branch, worktree, workspaceDir, signal, sessionId, agentOffset = 0 }) {
     for (let attempt = 1; ; attempt++) {
       const b = await compile({ worktree, workspaceDir, n: attempt, signal });
-      if (b.ok) return done(job, branch, worktree);
+      if (b.ok) return done(job, branch, worktree, { key, workspaceDir, signal, sessionId });
       logger.warn('job.compile_failed', { jobId: job.id, issueKey: key, attempt, timedOut: b.timedOut, codeErrors: b.codeErrors, log: b.logFile });
       if (b.timedOut) {
         step(job, 'VALIDATION_FAILED', { patch: { error: `Xcode build timed out after ${config.validate.timeoutMin} min (not a code error). Use Rebuild. Log: ${b.logFile}` } });
@@ -198,6 +235,9 @@ export function createAgentRunner({
         return;
       }
       if (attempt > agent.maxFixAttempts || !sessionId) {
+        if (multiAgent) {
+          jobStore.addKnowledge({ kind: 'build_failure', issueKey: key, title: `${key}: compile errors after automated fix`, body: b.tail.slice(0, 1500), sourceJob: job.id });
+        }
         step(job, 'VALIDATION_FAILED', { patch: { error: `${b.codeErrors} compile error(s) remain after ${attempt} build(s). Log: ${b.logFile}` } });
         notify(`${key}: build failed`, 'Compile errors remain; see the build log.');
         return;
@@ -224,7 +264,11 @@ export function createAgentRunner({
     notify(`${job.issue_key}: needs info`, question.slice(0, 120));
   }
 
-  async function done(job, branch, worktree) {
+  async function done(job, branch, worktree, ctx = {}) {
+    if (multiAgent && ctx.workspaceDir && job.state === 'VALIDATING') {
+      job = await analyze(job, { branch, worktree, ...ctx });
+      if (!job) return; // analysis ended the job (e.g. build broke after review feedback)
+    }
     let stat = '';
     try {
       stat = (await workspace.diffStat(worktree, job.target_branch || base)).trim().split('\n').at(-1) ?? '';
@@ -243,6 +287,7 @@ export function createAgentRunner({
       const { mrUrl, created } = await publisher.publish({ job, worktree, branch });
       job = step(job, 'MR_DRAFT', { note: created ? 'Draft MR created' : 'Draft MR updated', patch: { mr_url: mrUrl, error: null } });
       notify(`${job.issue_key}: Draft MR ready`, mrUrl);
+      if (multiAgent) await postAnalysis(job, branch, worktree);
       if (created && config.jira.commentOnMr !== false) await mrReadyComment(job, branch, worktree, mrUrl);
       const rv = reviewRuns.get(job.id);
       reviewRuns.delete(job.id);
@@ -252,6 +297,195 @@ export function createAgentRunner({
     } catch (err) {
       if (err?.aborted) throw err;
       fail(job, `push/MR failed: ${String(err?.message ?? err)}. Fix it, then use "Create MR".`);
+    }
+  }
+
+  // ---------------------------------------------------------------- multi-agent analysis (REVIEWING)
+  async function analyze(job, { key, branch, worktree, workspaceDir, signal, sessionId }) {
+    job = step(job, 'REVIEWING');
+    const tgt = job.target_branch || base;
+    const ticketMd = existsSync(path.join(workspaceDir, 'TICKET.md')) ? readFileSync(path.join(workspaceDir, 'TICKET.md'), 'utf8') : '';
+    const title = ticketTitle(ticketMd) || key;
+    const inv = readEvidence(workspaceDir, 'investigator');
+    const dev = readFixResult(workspaceDir);
+    const analysis = { startedAt: new Date().toISOString(), investigator: inv, review: { status: 'skipped', rounds: [] }, limitations: [] };
+
+    // 1. Reviewer ⇄ Developer (the reviewer is a separate read-only session: an agent never approves its own work)
+    if (agents.enabled('reviewer')) {
+      const maxRounds = agents.settings('reviewer').maxRounds ?? 2;
+      for (let round = 1; ; round++) {
+        const diff = await workspace.diff(worktree, tgt);
+        const r = await agents.invoke('reviewer', { job, cwd: worktree, prompt: reviewerPrompt({ title, inv, dev, diff, round }), workspaceDir, signal });
+        if (r.status !== 'ok') {
+          Object.assign(analysis.review, { status: 'failed', error: r.error });
+          break;
+        }
+        const findings = Array.isArray(r.output.findings) ? r.output.findings : [];
+        analysis.review.rounds.push({ round, verdict: r.output.verdict, summary: r.output.summary, challenge: r.output.challenge, findings });
+        const blocking = findings.filter((f) => f.severity === 'blocking');
+        if (r.output.verdict !== 'changes_requested' || !blocking.length) {
+          analysis.review.status = 'approved';
+          break;
+        }
+        if (round >= maxRounds || !sessionId) {
+          analysis.review.status = 'unresolved';
+          if (!sessionId) analysis.limitations.push('Reviewer findings could not be sent back to the Developer (no live session for this re-run).');
+          break;
+        }
+        const d = await runClaude({ job, cwd: worktree, prompt: reviewFeedbackPrompt({ findings: findings.filter((f) => f.severity !== 'minor'), round }), resumeSessionId: sessionId, n: nextAgentRun(workspaceDir), workspaceDir, signal });
+        if (!d.ok || d.status !== 'fixed') {
+          analysis.review.status = 'unresolved';
+          analysis.limitations.push(`Developer could not apply the review feedback (${d.reason ?? d.status}).`);
+          break;
+        }
+        sessionId = d.sessionId ?? sessionId;
+        const c = await commitChanges({ job, worktree, message: `${key}: address AI review (round ${round})\n\n${d.summary}\n\n${d.details}` });
+        if (!c.ok && !c.empty) {
+          fail(job, c.reason);
+          return null;
+        }
+        if (c.empty) {
+          analysis.review.status = 'unresolved';
+          analysis.review.developerResponse = `${d.summary}: ${d.details}`;
+          break;
+        }
+        const b = await compile({ worktree, workspaceDir, n: 10 + round, signal });
+        if (!b.ok) {
+          step(job, 'VALIDATION_FAILED', { patch: { error: `Build failed after applying AI review feedback (round ${round}). Log: ${b.logFile}` } });
+          notify(`${key}: build failed`, 'After applying the AI review feedback; see the build log.');
+          return null;
+        }
+      }
+    }
+
+    // 2. Risk ∥ Security (independent: one failing never stops the other)
+    const [diff, diffStat, files] = await Promise.all([workspace.diff(worktree, tgt), workspace.diffStat(worktree, tgt), workspace.diffFiles(worktree, tgt)]);
+    analysis.files = files;
+    const settle = async (name, prompt) => (agents.enabled(name) ? agents.invoke(name, { job, cwd: worktree, prompt, workspaceDir, signal }) : { status: 'skipped' });
+    const [risk, sec] = await Promise.allSettled([
+      settle('risk', riskPrompt({ title, inv, dev, diff, diffStat, review: analysis.review })),
+      settle('security', securityPrompt({ diff, files })),
+    ]);
+    for (const x of [risk, sec]) if (x.status === 'rejected' && x.reason?.aborted) throw x.reason;
+    const val = (x) => (x.status === 'fulfilled' ? x.value : { status: 'failed', error: String(x.reason?.message ?? x.reason) });
+    analysis.risk = val(risk);
+    const sensitive = (config.agents?.security?.sensitivePaths ?? DEFAULT_SENSITIVE).map(toRegex);
+    const touchesSensitive = files.some((f) => sensitive.some((re) => re.test(f)));
+    analysis.security = { ...val(sec), sensitivePaths: touchesSensitive };
+    analysis.security.required = touchesSensitive && analysis.security.status !== 'ok';
+    if (analysis.security.required) notify(`${key}: security review required`, 'Security-sensitive change; the Security agent did not complete.');
+
+    // 3. QA (needs the risk level for the scope)
+    if (qaRunner && config.validate?.enabled) {
+      const qa = await runQa(job, { key, worktree, workspaceDir, signal, sessionId, files, riskLevel: analysis.risk.output?.riskLevel });
+      analysis.qa = qa;
+      if (qa.abort) return null;
+    } else {
+      analysis.limitations.push('Automated tests were not run (QA disabled).');
+    }
+
+    analysis.headSha = await workspace.revParse(worktree, 'HEAD');
+    analysis.finishedAt = new Date().toISOString();
+    writeFileSync(path.join(workspaceDir, 'analysis.json'), JSON.stringify(analysis, null, 2));
+    const level = analysis.risk.output?.riskLevel;
+    jobStore.update(job.id, {}, { note: `analysis: risk ${level ?? 'n/a'}, review ${analysis.review.status}, security ${analysis.security.output?.verdict ?? analysis.security.status}${analysis.qa ? `, tests ${analysis.qa.executed.filter((t) => t.result === 'passed').length}/${analysis.qa.executed.length} passed` : ''}` });
+    return jobStore.getJob(job.id);
+  }
+
+  async function runQa(job, { key, worktree, workspaceDir, signal, sessionId, files, riskLevel }) {
+    const q = { maxClasses: 6, maxFixAttempts: 1, fullSuiteOnRisk: ['HIGH', 'CRITICAL'], testDirs: ['NaukriGulfTests', 'NaukriGulfITTests'], ...config.qa };
+    const result = { executed: [], notExecuted: [], selected: [], preExisting: [], regression: false, fixAttempts: 0 };
+    return agents.track(job, 'qa', async () => {
+      const appDir = path.join(worktree, appSubdir);
+      const prefix = appSubdir ? `${appSubdir.replace(/\/+$/, '')}/` : '';
+      const changed = files.filter((f) => f.startsWith(prefix)).map((f) => f.slice(prefix.length));
+      const full = q.fullSuiteOnRisk.includes(riskLevel);
+      let only = null;
+      if (!full) {
+        const picked = selectTests({ changedFiles: changed, tests: discoverTests(appDir, q.testDirs), testDirs: q.testDirs, maxClasses: q.maxClasses });
+        result.selected = picked.map((p) => `${p.className} (${p.why})`);
+        if (!picked.length) {
+          result.notExecuted.push({ what: 'XCTest', reason: 'no existing test class covers the changed code' });
+          return result;
+        }
+        only = picked.map((p) => p.className);
+      } else {
+        result.selected = [`${q.target} (whole target: risk ${riskLevel})`];
+      }
+      const derivedData = path.join(config.paths.home, 'DerivedData');
+      const shared = config.validate.sharedBuildTree !== false && workspace.syncBuildTree;
+      const srcRoot = shared ? path.join(config.paths.home, 'buildtree') : worktree;
+      const runOn = async (sha, label) => {
+        if (shared) await workspace.syncBuildTree({ repoPath: config.repo.path, buildDir: srcRoot, worktree, signal, sha });
+        return qaRunner.runTests({ cwd: path.join(srcRoot, appSubdir), only, logFile: path.join(workspaceDir, `test-${label}.log`), signal, derivedData });
+      };
+      for (let attempt = 0; ; attempt++) {
+        const r = await runOn(undefined, attempt ? `fix${attempt}` : 'change');
+        if (r.envError) {
+          result.notExecuted.push({ what: only ? only.join(', ') : q.target, reason: `tests could not run: ${r.envError}` });
+          return result;
+        }
+        result.executed = r.results;
+        const failing = r.results.filter((t) => t.result === 'failed').map((t) => t.test);
+        if (!failing.length) return result;
+        // Proof: same tests on the base commit. Fails there too → pre-existing, not caused by this change.
+        if (!shared) {
+          result.notExecuted.push({ what: 'baseline comparison', reason: 'needs the shared build tree' });
+          return result;
+        }
+        const baseSha = await workspace.revParse(worktree, `origin/${job.target_branch || base}`);
+        const b = await runOn(baseSha, 'base');
+        await workspace.syncBuildTree({ repoPath: config.repo.path, buildDir: srcRoot, worktree, signal });
+        if (b.envError) {
+          result.notExecuted.push({ what: 'baseline run on the base branch', reason: b.envError });
+          return result;
+        }
+        const failedOnBase = new Set(b.results.filter((t) => t.result === 'failed').map((t) => t.test));
+        result.preExisting = failing.filter((t) => failedOnBase.has(t));
+        const regressions = failing.filter((t) => !failedOnBase.has(t));
+        result.regression = regressions.length > 0;
+        if (!regressions.length || attempt >= q.maxFixAttempts || !sessionId) return result;
+        // Self-healing, bounded: the Developer fixes the regression, rebuild, run again.
+        result.fixAttempts++;
+        const d = await runClaude({ job, cwd: worktree, prompt: testFailurePrompt({ failures: regressions, logTail: r.tail }), resumeSessionId: sessionId, n: nextAgentRun(workspaceDir), workspaceDir, signal });
+        if (!d.ok || d.status !== 'fixed') return result;
+        const c = await commitChanges({ job, worktree, message: `${key}: fix test regression\n\n${d.summary}\n\n${d.details}` });
+        if (!c.ok) return result;
+        const bb = await compile({ worktree, workspaceDir, n: 20 + attempt, signal });
+        if (!bb.ok) {
+          step(job, 'VALIDATION_FAILED', { patch: { error: `Build failed after fixing a test regression. Log: ${bb.logFile}` } });
+          return { ...result, abort: true };
+        }
+      }
+    }, {
+      summarizeResult: (r) => `${r.executed.filter((t) => t.result === 'passed').length}/${r.executed.length} passed${r.regression ? ', REGRESSION' : ''}${r.notExecuted.length ? `; not run: ${r.notExecuted.map((n) => n.reason).join('; ')}` : ''}`.slice(0, 300),
+      isOk: (r) => !r.abort,
+    }).catch((err) => {
+      if (err?.aborted) throw err;
+      return { ...result, notExecuted: [...result.notExecuted, { what: 'XCTest', reason: `QA agent error: ${String(err?.message ?? err).slice(0, 200)}` }] };
+    });
+  }
+
+  /** 16-section analysis comment on the MR, once per analysed commit (safe on resume/re-publish). */
+  async function postAnalysis(job, branch, worktree) {
+    try {
+      const workspaceDir = path.dirname(worktree);
+      const analysis = readAnalysis(workspaceDir);
+      if (!analysis?.headSha || analysis.headSha !== (await workspace.revParse(worktree, 'HEAD'))) return;
+      const body = buildMrReport({
+        key: job.issue_key,
+        title: ticketTitle(existsSync(path.join(workspaceDir, 'TICKET.md')) ? readFileSync(path.join(workspaceDir, 'TICKET.md'), 'utf8') : '') || job.issue_key,
+        jiraUrl: jira.browseUrl(job.issue_key),
+        dev: readFixResult(workspaceDir),
+        analysis,
+        buildCmd: 'xcodebuild NaukriGulf_Debug (iOS Simulator)',
+        branch,
+        target: job.target_branch || base,
+      });
+      const posted = await publisher.noteOnce(job, REPORT_MARK(analysis.headSha), body);
+      if (posted) jobStore.update(job.id, {}, { note: 'MR analysis comment posted' });
+    } catch (err) {
+      logger.warn('job.analysis_comment_failed', { jobId: job.id, err });
     }
   }
 
@@ -266,7 +500,11 @@ export function createAgentRunner({
         '',
         r ? `What changed: ${r.summary}` : null,
         r?.details || null,
-        ...(impact.length ? ['', 'Impact area:', ...impact] : []),
+        ...(() => {
+          const lines = jiraRiskLines(readAnalysis(path.dirname(worktree)));
+          if (lines.length) return ['', 'Risk and impact area:', ...lines];
+          return impact.length ? ['', 'Impact area:', ...impact] : [];
+        })(),
         '',
         `${BOT_MARK} (automated)`,
       ].filter((l) => l !== null);

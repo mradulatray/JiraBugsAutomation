@@ -1,0 +1,30 @@
+{
+  "agent": "developer",
+  "mandatory": true,
+  "readOnly": false,
+  "tools": [
+    "Read",
+    "Glob",
+    "Grep",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "TodoWrite"
+  ],
+  "defaults": {
+    "timeoutMin": 40,
+    "retries": 0
+  },
+  "output": {
+    "required": [
+      "status",
+      "summary"
+    ],
+    "enums": {
+      "status": [
+        "fixed",
+        "needs_info"
+      ]
+    }
+  }
+}

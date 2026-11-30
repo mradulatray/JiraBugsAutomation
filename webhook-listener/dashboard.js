@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { parseClaudeOutput } from '../agent-runner/claudeAgent.js';
 import { TRANSIENT_STATES } from '../queue/stateMachine.js';
 import { CLEANABLE_STATES, WATCHED_STATES } from '../gitlab-integration/mrWatcher.js';
+import { readAnalysis } from '../agent-runner/report.js';
 
 const execFileAsync = promisify(execFile);
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -75,6 +76,23 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     return lastRunError ? { error: lastRunError } : null;
   }
 
+  /** Compact multi-agent analysis for the portal (risk, impact, review, security, tests). */
+  function analysisView(job) {
+    const a = readAnalysis(wsDir(job.issue_key));
+    if (!a) return null;
+    const risk = a.risk?.status === 'ok' ? a.risk.output : null;
+    const lastReview = a.review?.rounds?.at(-1);
+    const areas = (xs) => (xs ?? []).slice(0, 8).map((x) => ({ area: x.area, reason: x.reason }));
+    return {
+      headSha: a.headSha,
+      risk: risk ? { level: risk.riskLevel, justification: risk.justification, direct: areas(risk.direct), indirect: areas(risk.indirect), potential: areas(risk.potential), qaTestCases: (risk.qaTestCases ?? []).slice(0, 8) } : { level: null, error: a.risk?.error ?? a.risk?.status },
+      review: { status: a.review?.status, rounds: a.review?.rounds?.length ?? 0, open: (lastReview?.findings ?? []).filter((f) => f.severity !== 'minor').slice(0, 8), error: a.review?.error },
+      security: { status: a.security?.status, verdict: a.security?.output?.verdict ?? null, required: Boolean(a.security?.required), findings: (a.security?.output?.findings ?? []).slice(0, 6), error: a.security?.error },
+      qa: a.qa ? { executed: a.qa.executed?.length ?? 0, passed: a.qa.executed?.filter((t) => t.result === 'passed').length ?? 0, failed: (a.qa.executed ?? []).filter((t) => t.result === 'failed').map((t) => t.test).slice(0, 10), preExisting: a.qa.preExisting ?? [], regression: Boolean(a.qa.regression), notExecuted: a.qa.notExecuted ?? [], selected: a.qa.selected ?? [] } : null,
+      limitations: a.limitations ?? [],
+    };
+  }
+
   function view(job, { full = false } = {}) {
     const v = {
       id: job.id,
@@ -112,7 +130,9 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
       v.canRetryPostMerge = Object.values(pm.steps ?? {}).some((x) => !x.ok);
     }
     v.canCleanup = Boolean(watcher) && CLEANABLE_STATES.includes(job.state) && existsSync(path.join(wsDir(job.issue_key), 'repo'));
+    v.analysis = analysisView(job);
     if (full) {
+      v.agentRuns = jobStore.agentRuns ? jobStore.agentRuns(job.id) : [];
       v.events = jobStore.jobEvents(job.id);
       v.ticket = existsSync(ticket) ? readFileSync(ticket, 'utf8').slice(0, 60_000) : null;
       if (job.state === 'VALIDATING' || job.state === 'VALIDATION_FAILED') {
@@ -127,6 +147,12 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
   });
 
   r.get('/api/jobs', (req, res) => res.json(jobStore.listJobs(100).map((j) => view(j))));
+
+  // Agent health monitor + memory size
+  r.get('/api/health', (req, res) => {
+    const days = Math.min(365, Math.max(1, Number(req.query.days) || 30));
+    res.json({ ...(jobStore.agentHealth ? jobStore.agentHealth(days) : { agents: [] }), knowledge: jobStore.listKnowledge ? jobStore.listKnowledge(1000).length : 0, multiAgent: Boolean(config.agents?.enabled) });
+  });
 
   const withJob = (fn) => async (req, res) => {
     const job = jobStore.getJob(Number(req.params.id));

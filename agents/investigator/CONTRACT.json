@@ -1,0 +1,28 @@
+{
+  "agent": "investigator",
+  "mandatory": false,
+  "readOnly": true,
+  "tools": [
+    "Read",
+    "Glob",
+    "Grep"
+  ],
+  "defaults": {
+    "timeoutMin": 15,
+    "retries": 1,
+    "maxBudgetUsd": 3
+  },
+  "output": {
+    "required": [
+      "status",
+      "rootCause",
+      "plan"
+    ],
+    "enums": {
+      "status": [
+        "ready",
+        "needs_info"
+      ]
+    }
+  }
+}

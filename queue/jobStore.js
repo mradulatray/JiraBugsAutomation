@@ -47,6 +47,35 @@ export function openJobStore(dbPath) {
       delivery_id TEXT PRIMARY KEY,
       received_at TEXT NOT NULL
     );
+    -- One row per agent attempt: audit trail + health metrics (agents never share state except via outputs).
+    CREATE TABLE IF NOT EXISTS agent_runs (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_id      INTEGER NOT NULL REFERENCES jobs(id),
+      agent       TEXT NOT NULL,
+      attempt     INTEGER NOT NULL DEFAULT 1,
+      status      TEXT NOT NULL,           -- running | succeeded | failed | skipped
+      started_at  TEXT NOT NULL,
+      finished_at TEXT,
+      duration_ms INTEGER,
+      cost_usd    REAL,
+      error       TEXT,
+      summary     TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_runs_job ON agent_runs(job_id);
+    CREATE INDEX IF NOT EXISTS idx_agent_runs_agent ON agent_runs(agent, started_at);
+    -- Engineering memory. Rows are never edited (versioned by insert); verified = came from a merged fix.
+    CREATE TABLE IF NOT EXISTS knowledge (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind       TEXT NOT NULL,            -- fix | failed_approach | build_failure | review_finding
+      issue_key  TEXT,
+      title      TEXT NOT NULL,
+      body       TEXT NOT NULL,
+      files      TEXT NOT NULL DEFAULT '[]',
+      source_job INTEGER,
+      verified   INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_knowledge_kind ON knowledge(kind, created_at);
   `);
   const have = new Set(db.prepare('PRAGMA table_info(jobs)').all().map((c) => c.name));
   for (const [col, type] of Object.entries(ADDED_COLUMNS)) if (!have.has(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${type}`);
@@ -137,6 +166,52 @@ export function openJobStore(dbPath) {
     });
   }
 
+  // ---- agent runs (audit + health) ----
+  function startAgentRun(jobId, agent, attempt = 1) {
+    const r = db.prepare('INSERT INTO agent_runs (job_id, agent, attempt, status, started_at) VALUES (?, ?, ?, ?, ?)').run(jobId, agent, attempt, 'running', nowIso());
+    return Number(r.lastInsertRowid);
+  }
+
+  function finishAgentRun(runId, { status, error = null, costUsd = null, summary = null }) {
+    const row = db.prepare('SELECT started_at FROM agent_runs WHERE id = ?').get(runId);
+    if (!row) return;
+    const ms = Date.now() - Date.parse(row.started_at);
+    db.prepare('UPDATE agent_runs SET status = ?, finished_at = ?, duration_ms = ?, cost_usd = ?, error = ?, summary = ? WHERE id = ?')
+      .run(status, nowIso(), ms, Number.isFinite(costUsd) ? costUsd : null, error ? String(error).slice(0, 1000) : null, summary ? String(summary).slice(0, 300) : null, runId);
+  }
+
+  const agentRuns = (jobId) => db.prepare('SELECT * FROM agent_runs WHERE job_id = ? ORDER BY id').all(jobId);
+
+  /** Per-agent health over the last `days` days. */
+  function agentHealth(days = 30) {
+    const since = new Date(Date.now() - days * 86_400_000).toISOString();
+    const rows = db.prepare(`
+      SELECT agent,
+             COUNT(*) AS runs,
+             SUM(status = 'succeeded') AS succeeded,
+             SUM(status = 'failed') AS failed,
+             SUM(status = 'skipped') AS skipped,
+             SUM(attempt > 1) AS retries,
+             CAST(AVG(CASE WHEN status != 'skipped' THEN duration_ms END) AS INTEGER) AS avg_ms,
+             ROUND(SUM(COALESCE(cost_usd, 0)), 2) AS cost_usd
+      FROM agent_runs WHERE started_at >= ? AND status != 'running' GROUP BY agent ORDER BY agent`).all(since);
+    const errors = db.prepare(`
+      SELECT agent, error, COUNT(*) AS n FROM agent_runs
+      WHERE started_at >= ? AND status = 'failed' AND error IS NOT NULL GROUP BY agent, error ORDER BY n DESC LIMIT 20`).all(since);
+    const jobs = db.prepare(`SELECT state, COUNT(*) AS n FROM jobs WHERE created_at >= ? GROUP BY state`).all(since);
+    return { days, agents: rows.map((r) => ({ ...r, successRate: r.runs - r.skipped ? Math.round((100 * r.succeeded) / (r.runs - r.skipped)) : null })), topErrors: errors, jobs: Object.fromEntries(jobs.map((j) => [j.state, j.n])) };
+  }
+
+  // ---- knowledge (memory) ----
+  function addKnowledge({ kind, issueKey = null, title, body, files = [], sourceJob = null, verified = false }) {
+    const r = db.prepare('INSERT INTO knowledge (kind, issue_key, title, body, files, source_job, verified, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(kind, issueKey, String(title).slice(0, 300), String(body).slice(0, 4000), JSON.stringify(files.slice(0, 50)), sourceJob, verified ? 1 : 0, nowIso());
+    return Number(r.lastInsertRowid);
+  }
+
+  const listKnowledge = (limit = 500) => db.prepare('SELECT * FROM knowledge ORDER BY id DESC LIMIT ?').all(limit).map((k) => ({ ...k, files: JSON.parse(k.files || '[]'), verified: Boolean(k.verified) }));
+  const hasKnowledge = (kind, sourceJob) => Boolean(db.prepare('SELECT 1 FROM knowledge WHERE kind = ? AND source_job = ? LIMIT 1').get(kind, sourceJob));
+
   function listByStates(states) {
     return db.prepare(`SELECT * FROM jobs WHERE state IN (${inList(states)}) ORDER BY id`).all();
   }
@@ -153,6 +228,13 @@ export function openJobStore(dbPath) {
     transition,
     update,
     listByStates,
+    startAgentRun,
+    finishAgentRun,
+    agentRuns,
+    agentHealth,
+    addKnowledge,
+    listKnowledge,
+    hasKnowledge,
     recoverInterrupted,
     getJob: (id) => stmt.byId.get(id),
     listJobs: (limit = 20) => stmt.list.all(limit),

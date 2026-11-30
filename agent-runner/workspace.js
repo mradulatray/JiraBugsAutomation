@@ -143,8 +143,9 @@ export function createWorkspace({ run, git = 'git' }) {
    * sees the same source paths each time and only recompiles what changed. git leaves unchanged
    * files untouched (mtimes kept), which is what makes the incremental build work.
    */
-  async function syncBuildTree({ repoPath, buildDir, worktree, signal }) {
-    const sha = (await sh(worktree, ['rev-parse', 'HEAD'])).trim();
+  async function syncBuildTree({ repoPath, buildDir, worktree, signal, sha: wanted }) {
+    // `sha` (optional): build another commit, e.g. the base branch for the QA baseline run.
+    const sha = wanted ?? (await sh(worktree, ['rev-parse', 'HEAD'])).trim();
     if (!existsSync(path.join(buildDir, '.git'))) {
       await sh(repoPath, ['worktree', 'prune'], { signal });
       await sh(repoPath, ['worktree', 'add', '--detach', buildDir, sha], { signal, timeoutMs: 15 * 60_000 });
@@ -190,5 +191,17 @@ export function createWorkspace({ run, git = 'git' }) {
     return out;
   }
 
-  return { prepare, changedFiles, checkAllowed, commitAll, diffStat, hasCommits, commitMessages, push, syncBuildTree, cleanup };
+  /** Full diff of the branch against origin/<base>, capped (agents get it as context). */
+  async function diff(worktree, base, maxChars = 80_000) {
+    const d = await sh(worktree, ['diff', '--no-color', '--unified=5', `origin/${base}...HEAD`]);
+    return d.length > maxChars ? `${d.slice(0, maxChars)}\n… diff truncated (${d.length - maxChars} more characters)` : d;
+  }
+
+  async function diffFiles(worktree, base) {
+    return (await sh(worktree, ['diff', '--name-only', `origin/${base}...HEAD`])).split('\n').map((l) => l.trim()).filter(Boolean);
+  }
+
+  const revParse = async (worktree, ref) => (await sh(worktree, ['rev-parse', ref])).trim();
+
+  return { prepare, changedFiles, checkAllowed, commitAll, diffStat, hasCommits, commitMessages, push, syncBuildTree, cleanup, diff, diffFiles, revParse };
 }

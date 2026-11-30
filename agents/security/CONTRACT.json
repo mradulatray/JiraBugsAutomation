@@ -1,0 +1,29 @@
+{
+  "agent": "security",
+  "mandatory": false,
+  "readOnly": true,
+  "tools": [
+    "Read",
+    "Glob",
+    "Grep"
+  ],
+  "defaults": {
+    "timeoutMin": 10,
+    "retries": 1,
+    "maxBudgetUsd": 2
+  },
+  "output": {
+    "required": [
+      "verdict",
+      "sensitive",
+      "findings"
+    ],
+    "enums": {
+      "verdict": [
+        "pass",
+        "concerns",
+        "fail"
+      ]
+    }
+  }
+}

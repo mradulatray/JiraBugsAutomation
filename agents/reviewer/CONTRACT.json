@@ -1,0 +1,28 @@
+{
+  "agent": "reviewer",
+  "mandatory": false,
+  "readOnly": true,
+  "tools": [
+    "Read",
+    "Glob",
+    "Grep"
+  ],
+  "defaults": {
+    "timeoutMin": 15,
+    "retries": 1,
+    "maxBudgetUsd": 3,
+    "maxRounds": 2
+  },
+  "output": {
+    "required": [
+      "verdict",
+      "findings"
+    ],
+    "enums": {
+      "verdict": [
+        "approve",
+        "changes_requested"
+      ]
+    }
+  }
+}

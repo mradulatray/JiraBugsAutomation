@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { formatImpact, readFixResult } from '../agent-runner/claudeAgent.js';
+import { mrSummary, readAnalysis } from '../agent-runner/report.js';
 // Phase 6: push the bug branch and open (or update) a Draft MR into the target branch.
 // The MR is always a Draft; merging stays a human decision.
 
@@ -14,13 +15,14 @@ export function mrTitle(issueKey, summary) {
   return `Draft: ${issueKey}: ${s}`.slice(0, 250);
 }
 
-export function mrDescription({ issueKey, jiraUrl, messages, diffStat, buildCmd, impact = [] }) {
+export function mrDescription({ issueKey, jiraUrl, messages, diffStat, buildCmd, impact = [], summary = [] }) {
   const first = messages[0] ?? '';
   const body = first.split('\n').slice(1).join('\n').replace(/\n*Automated fix by[\s\S]*$/, '').trim();
   const followUps = messages.slice(1).map((m) => `- ${m.split('\n')[0]}`).join('\n');
   return [
     `**Jira:** [${issueKey}](${jiraUrl})`,
     '',
+    ...(summary.length ? ['### Risk summary', ...summary, ''] : []),
     '### What changed',
     body || '_See commits._',
     followUps ? `\n### Follow-up commits\n${followUps}` : '',
@@ -42,6 +44,17 @@ export function mrDescription({ issueKey, jiraUrl, messages, diffStat, buildCmd,
 }
 
 export function createPublisher({ config, gitlab, workspace, jira, logger, getToken = null }) {
+  // Risk summary only when analysis.json describes exactly the commit being published.
+  async function currentAnalysisSummary(worktree) {
+    const a = readAnalysis(path.dirname(worktree));
+    if (!a?.headSha || !workspace.revParse) return [];
+    try {
+      return a.headSha === (await workspace.revParse(worktree, 'HEAD')) ? mrSummary(a) : [];
+    } catch {
+      return [];
+    }
+  }
+
   const remoteUrl = getToken ? `${config.gitlab.baseUrl.replace(/\/+$/, '')}/${config.gitlab.projectPath}.git` : null;
   const target = config.gitlab.defaultTargetBranch;
   return {
@@ -64,6 +77,7 @@ export function createPublisher({ config, gitlab, workspace, jira, logger, getTo
           diffStat: await workspace.diffStat(worktree, tgt),
           buildCmd: 'xcodebuild NaukriGulf_Debug (iOS Simulator)',
           impact: formatImpact(readFixResult(path.dirname(worktree))?.impact, { markdown: true }),
+          summary: await currentAnalysisSummary(worktree),
         }),
         remove_source_branch: true,
         labels: (config.gitlab.mrLabels ?? []).join(',') || undefined,
@@ -78,6 +92,15 @@ export function createPublisher({ config, gitlab, workspace, jira, logger, getTo
       }
       const created = await gitlab.createMr(mr);
       return { mrUrl: created.web_url, created: true };
+    },
+    /** Adds a comment unless one containing `marker` already exists (idempotent on resume). Returns true if posted. */
+    async noteOnce(job, marker, body) {
+      const iid = mrIid(job.mr_url);
+      if (!iid) throw new Error('job has no MR');
+      const ds = await gitlab.mrDiscussions(iid);
+      if (ds.some((d) => (d.notes ?? []).some((n) => String(n.body ?? '').includes(marker)))) return false;
+      await gitlab.createMrNote(iid, body);
+      return true;
     },
     /** Adds a comment to the job's MR. */
     async note(job, body) {

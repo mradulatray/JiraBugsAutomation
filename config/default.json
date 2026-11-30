@@ -95,6 +95,33 @@
     "maxFixAttempts": 2,
     "pollSec": 15
   },
+  "agents": {
+    "enabled": true,
+    "investigator": {},
+    "reviewer": {
+      "maxRounds": 2
+    },
+    "risk": {},
+    "security": {}
+  },
+  "qa": {
+    "enabled": true,
+    "workspace": "NaukriGulf.xcworkspace",
+    "scheme": "NaukriGulf_Debug",
+    "target": "NaukriGulfITTests",
+    "destination": "platform=iOS Simulator,name=iPhone 16",
+    "testDirs": [
+      "NaukriGulfTests",
+      "NaukriGulfITTests"
+    ],
+    "maxClasses": 6,
+    "timeoutMin": 30,
+    "fullSuiteOnRisk": [
+      "HIGH",
+      "CRITICAL"
+    ],
+    "maxFixAttempts": 1
+  },
   "validate": {
     "enabled": true,
     "timeoutMin": 90,

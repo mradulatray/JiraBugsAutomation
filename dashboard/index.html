@@ -48,11 +48,11 @@
   .title { flex: 1 1 260px; min-width: 0; }
   .title .t { display: block; color: var(--text); overflow-wrap: anywhere; }
   .meta { color: var(--muted); font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
-  .steps { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; margin: 12px 0 4px; }
+  .steps { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; margin: 12px 0 4px; }
   .steps div { height: 4px; border-radius: 2px; background: var(--line); }
   .steps div.done { background: var(--ok); } .steps div.now { background: var(--run); animation: pulse 1.4s ease-in-out infinite; }
   .steps div.fail { background: var(--bad); }
-  .steplabels { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; font-size: 11px; color: var(--muted); }
+  .steplabels { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; font-size: 11px; color: var(--muted); }
   @keyframes pulse { 50% { opacity: .45; } }
   @media (prefers-reduced-motion: reduce) { .steps div.now { animation: none; } }
   .box { margin-top: 12px; padding: 10px 12px; border-radius: 8px; overflow-wrap: anywhere; }
@@ -64,7 +64,13 @@
   .box p { margin: 0; white-space: pre-wrap; }
   .box ul { margin: 4px 0 0; padding-left: 18px; } .box li { margin: 2px 0; overflow-wrap: anywhere; }
   .box li .who { font-weight: 600; } .box li .where { color: var(--muted); font-size: 12px; }
-  .ok-mark { color: var(--ok); font-weight: 700; } .bad-mark { color: var(--bad); font-weight: 700; }
+  .ok-mark { color: var(--ok); font-weight: 700; }
+  .risk { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+  .risk.LOW { color: var(--ok); background: var(--ok-bg); } .risk.MEDIUM { color: var(--warn); background: var(--warn-bg); }
+  .risk.HIGH, .risk.CRITICAL { color: var(--bad); background: var(--bad-bg); }
+  .box h4 { margin: 8px 0 2px; font-size: 12px; } table.health { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.health th, table.health td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  table.health th { color: var(--muted); font-weight: 600; font-size: 12px; } .bad-mark { color: var(--bad); font-weight: 700; }
   textarea { width: 100%; min-height: 90px; margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font: inherit; resize: vertical; }
   .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
   button.btn { border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 6px 12px; border-radius: 7px; font: inherit; font-weight: 600; cursor: pointer; }
@@ -110,15 +116,17 @@ const LABEL = {
   PUSHING: ['Pushing to GitLab', 's-run'], MR_DRAFT: ['Draft MR open', 's-ok'],
   NEEDS_INFO: ['Needs your input', 's-warn'], VALIDATION_FAILED: ['Build failed', 's-bad'],
   FAILED: ['Failed', 's-bad'], INTERRUPTED: ['Interrupted', 's-warn'], CANCELLED: ['Cancelled', 's-idle'],
-  MERGED: ['Merged', 's-ok'], MR_CLOSED: ['MR closed', 's-idle'], CHANGES_REQUESTED: ['Changes requested', 's-warn'],
+  REVIEWING: ['AI review, risk & tests', 's-run'], MERGED: ['Merged', 's-ok'], MR_CLOSED: ['MR closed', 's-idle'], CHANGES_REQUESTED: ['Changes requested', 's-warn'],
 };
-const STEP_NAMES = ['Ticket', 'Claude fix', 'Commit', 'Xcode build', 'Ready'];
-const STEP_OF = { QUEUED: -1, FETCHING: 0, ANALYZING: 1, IMPLEMENTING: 2, VALIDATING: 3, VALIDATED: 5, PUSHING: 5, MR_DRAFT: 5, CHANGES_REQUESTED: 5, MERGED: 5 };
+const STEP_NAMES = ['Ticket', 'Claude fix', 'Commit', 'Xcode build', 'Review & tests', 'Ready'];
+const STEP_OF = { QUEUED: -1, FETCHING: 0, ANALYZING: 1, IMPLEMENTING: 2, VALIDATING: 3, REVIEWING: 4, VALIDATED: 6, PUSHING: 6, MR_DRAFT: 6, CHANGES_REQUESTED: 6, MERGED: 6 };
 const TABS = [
   ['needs', 'Needs you', (j) => ['NEEDS_INFO', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'CHANGES_REQUESTED'].includes(j.state)],
   ['progress', 'In progress', (j) => j.state === 'QUEUED' || j.running],
-  ['ready', 'Ready', (j) => ['VALIDATED', 'MR_DRAFT', 'MERGED'].includes(j.state)],
+  ['ready', 'Awaiting approval', (j) => ['VALIDATED', 'MR_DRAFT'].includes(j.state)],
+  ['done', 'Done', (j) => ['MERGED', 'MR_CLOSED', 'CANCELLED'].includes(j.state)],
   ['all', 'All', () => true],
+  ['agents', 'Agents', () => false],
 ];
 
 let tab = safeGet('tab') || 'needs';
@@ -168,6 +176,41 @@ function steps(j) {
   return `<div class="steps" aria-hidden="true">${bars}</div><div class="steplabels">${STEP_NAMES.map((n) => `<span>${n}</span>`).join('')}</div>`;
 }
 
+function analysisBox(a) {
+  const li = (xs) => xs.map((x) => `<li><span class="who">${esc(x.area)}</span> <span class="where">${esc(x.reason)}</span></li>`).join('');
+  const r = a.risk;
+  const parts = [];
+  if (r.level) {
+    parts.push(`<p><b>Risk ${esc(r.level)}:</b> ${esc(r.justification)}</p>`);
+    if (r.direct.length) parts.push(`<h4>Directly changed</h4><ul>${li(r.direct)}</ul>`);
+    if (r.indirect.length) parts.push(`<h4>Indirectly affected</h4><ul>${li(r.indirect)}</ul>`);
+    if (r.potential.length) parts.push(`<h4>Potentially affected</h4><ul>${li(r.potential)}</ul>`);
+  } else parts.push(`<p>Risk analysis did not run (${esc(r.error || 'n/a')}).</p>`);
+  const rv = a.review;
+  parts.push(`<h4>AI code review</h4><p>${rv.status === 'approved' ? `<span class="ok-mark">✓</span> approved after ${rv.rounds} round(s)` : rv.status === 'unresolved' ? `<span class="bad-mark">!</span> findings still open after ${rv.rounds} round(s)` : esc(rv.status + (rv.error ? ': ' + rv.error : ''))}</p>${rv.open.length ? `<ul>${rv.open.map((f) => `<li>[${esc(f.severity)}] <span class="where">${esc(f.file || '')}</span> ${esc(f.issue)}</li>`).join('')}</ul>` : ''}`);
+  const sc = a.security;
+  parts.push(`<h4>Security</h4><p>${sc.required ? '<span class="bad-mark">⚠ SECURITY REVIEW REQUIRED</span> - ' : ''}${sc.verdict ? esc(sc.verdict) : esc(sc.status + (sc.error ? ': ' + sc.error : ''))}</p>${sc.findings.length ? `<ul>${sc.findings.map((f) => `<li>[${esc(f.severity)}] ${esc(f.file || '')}: ${esc(f.issue)}</li>`).join('')}</ul>` : ''}`);
+  const q = a.qa;
+  parts.push(`<h4>Tests</h4><p>${q ? `${q.passed}/${q.executed} passed${q.regression ? ' · <span class="bad-mark">regression</span>' : ''}${q.failed.length ? `<br>Failed: ${esc(q.failed.join(', '))}` : ''}${q.preExisting.length ? `<br>Pre-existing (fail on base too): ${esc(q.preExisting.join(', '))}` : ''}${q.notExecuted.map((n) => `<br>Not run: ${esc(n.what)} - ${esc(n.reason)}`).join('')}` : 'QA disabled'}</p>`);
+  if (r.qaTestCases?.length) parts.push(`<h4>Recommended QA cases</h4><ul>${r.qaTestCases.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>`);
+  if (a.limitations.length) parts.push(`<h4>Limitations</h4><ul>${a.limitations.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`);
+  const bad = r.level === 'HIGH' || r.level === 'CRITICAL' || sc.required || rv.status === 'unresolved' || q?.regression;
+  return `<div class="box ${bad ? 'q' : 'p'}"><h3>AI analysis</h3>${parts.join('')}</div>`;
+}
+
+let health = null;
+function healthHtml() {
+  if (!health) return '<div class="empty">Loading…</div>';
+  if (!health.agents.length) return `<div class="empty">No agent runs in the last ${health.days} days.${health.multiAgent ? '' : ' Multi-agent mode is off (agents.enabled).'}</div>`;
+  const rows = health.agents.map((a) => `<tr><td><b>${esc(a.agent)}</b></td><td>${a.runs}</td><td>${a.successRate == null ? '-' : a.successRate + '%'}</td><td>${a.failed}</td><td>${a.retries}</td><td>${a.avg_ms == null ? '-' : Math.round(a.avg_ms / 1000) + ' s'}</td><td>$${a.cost_usd ?? 0}</td></tr>`).join('');
+  const errs = health.topErrors.map((e) => `<li><b>${esc(e.agent)}</b>: ${esc(e.error)} (${e.n}×)</li>`).join('');
+  const jobs = Object.entries(health.jobs).map(([k, n]) => `${esc(k)}: ${n}`).join(' · ');
+  return `<article class="card"><h3 style="margin:0 0 8px">Agent health - last ${health.days} days</h3>
+    <table class="health"><tr><th>Agent</th><th>Runs</th><th>Success</th><th>Failed</th><th>Retries</th><th>Avg time</th><th>Cost</th></tr>${rows}</table>
+    ${errs ? `<h4>Most common failures</h4><ul>${errs}</ul>` : ''}
+    <p class="hint">Jobs: ${jobs || 'none'} · Memory entries: ${health.knowledge}</p></article>`;
+}
+
 function card(j) {
   const [label, cls] = LABEL[j.state] || [j.state, 's-idle'];
   const a = j.agent;
@@ -195,6 +238,7 @@ function card(j) {
     const rows = Object.entries(j.postMerge.steps).map(([k, st]) => `<li>${st.ok ? '<span class="ok-mark">✓</span>' : '<span class="bad-mark">✗</span>'} ${NAMES[k] || esc(k)}: ${esc(st.ok ? st.msg : st.error + (st.tries ? ' (tried ' + st.tries + 'x)' : ''))}</li>`).join('');
     body += `<div class="box a"><h3>After merge</h3>${rows ? `<ul>${rows}</ul>` : '<p>Running…</p>'}</div>`;
   }
+  if (j.analysis) body += analysisBox(j.analysis);
   if (j.mrUrl && j.state !== 'MERGED') {
     body += `<div class="box a"><h3>Merge request</h3><p><a href="${esc(j.mrUrl)}" target="_blank" rel="noopener noreferrer">${esc(j.mrUrl)}</a>\nDraft — review, test, then mark ready and merge in GitLab.</p></div>`;
   }
@@ -232,6 +276,7 @@ function card(j) {
         <span class="t">${esc(j.title || '')}</span>
         <div class="meta">${j.branch ? esc(j.branch) + ' → ' + esc(j.target) + ' · ' : ''}updated ${ago(j.updatedAt)}${j.attempts > 1 ? ' · attempt ' + j.attempts : ''}</div>
       </div>
+      ${j.analysis?.risk?.level ? `<span class="risk ${esc(j.analysis.risk.level)}" title="Risk (Risk agent)">${esc(j.analysis.risk.level)} risk</span>` : ''}
       <span class="pill ${cls}">${label}</span>
     </div>
     ${STEP_OF[j.state] !== undefined || ['FAILED', 'VALIDATION_FAILED', 'NEEDS_INFO', 'INTERRUPTED'].includes(j.state) ? steps(j) : ''}
@@ -239,7 +284,7 @@ function card(j) {
     <details data-details="${j.id}" ${open[j.id] ? 'open' : ''}>
       <summary>Details</summary>
       <div class="tabs2">
-        ${['history', 'ticket', 'diff', 'build'].map((v) => `<button data-view="${v}" data-id="${j.id}" aria-selected="${(detailCache[j.id]?.view || 'history') === v}">${{ history: 'History', ticket: 'Ticket', diff: 'Code change', build: 'Build log' }[v]}</button>`).join('')}
+        ${['history', 'agents', 'ticket', 'diff', 'build'].map((v) => `<button data-view="${v}" data-id="${j.id}" aria-selected="${(detailCache[j.id]?.view || 'history') === v}">${{ history: 'History', agents: 'Agents', ticket: 'Ticket', diff: 'Code change', build: 'Build log' }[v]}</button>`).join('')}
       </div>
       <div data-detail="${j.id}">${detailCache[j.id]?.html || '<span class="hint">Loading…</span>'}</div>
     </details>
@@ -248,13 +293,14 @@ function card(j) {
 
 function render() {
   renderTabs();
+  if (tab === 'agents') { document.getElementById('list').innerHTML = healthHtml(); return; }
   const f = TABS.find((t) => t[0] === tab)[2];
   const list = jobs.filter(f);
   const el = document.getElementById('list');
   const active = document.activeElement;
   const focusId = active?.dataset?.draft;
   const sel = focusId ? [active.selectionStart, active.selectionEnd] : null;
-  el.innerHTML = list.length ? list.map(card).join('') : `<div class="empty">${{ needs: 'Nothing needs you right now.', progress: 'Nothing is running.', ready: 'No ready fixes yet.', all: 'No jobs yet. Assign a Bug to yourself in Jira.' }[tab]}</div>`;
+  el.innerHTML = list.length ? list.map(card).join('') : `<div class="empty">${{ needs: 'Nothing needs you right now.', progress: 'Nothing is running.', ready: 'Nothing is waiting for your approval.', done: 'Nothing finished yet.', all: 'No jobs yet. Assign a Bug to yourself in Jira.' }[tab]}</div>`;
   if (focusId) {
     const t = el.querySelector(`textarea[data-draft="${focusId}"]`);
     if (t) { t.focus(); t.setSelectionRange(sel[0], sel[1]); }
@@ -264,6 +310,7 @@ function render() {
 async function refresh() {
   try {
     const [status, list] = await Promise.all([api('/api/status'), api('/api/jobs')]);
+    if (tab === 'agents') { health = await api('/api/health').catch(() => health); render(); }
     const svc = document.getElementById('svc');
     if (status.killed) { svc.className = 'pill s-bad'; svc.textContent = 'Stopped (kill switch)'; }
     else if (!status.runnerEnabled) { svc.className = 'pill s-warn'; svc.textContent = 'Agent disabled'; }
@@ -310,6 +357,9 @@ async function loadDetail(id, view, quiet) {
         html = '<table class="hist">' + d.events.slice().reverse().map((e) => `<tr><td>${new Date(e.at).toLocaleString()}</td><td>${esc(e.from_state || '—')} → <b>${esc(e.to_state)}</b>${e.note ? '<br><span class="hint">' + esc(e.note) + '</span>' : ''}</td></tr>`).join('') + '</table>';
       } else if (view === 'ticket') {
         html = d.ticket ? `<pre style="white-space:pre-wrap">${esc(d.ticket)}</pre>` : '<span class="hint">Ticket not fetched yet.</span>';
+      } else if (view === 'agents') {
+        const runs = d.agentRuns || [];
+        html = runs.length ? '<table class="hist">' + runs.slice().reverse().map((r) => `<tr><td>${new Date(r.started_at).toLocaleString()}</td><td><b>${esc(r.agent)}</b>${r.attempt > 1 ? ' (retry ' + r.attempt + ')' : ''} - ${r.status === 'succeeded' ? '<span class="ok-mark">✓</span>' : r.status === 'failed' ? '<span class="bad-mark">✗</span>' : esc(r.status)} ${r.duration_ms != null ? Math.round(r.duration_ms / 1000) + ' s' : ''}${r.cost_usd ? ' · $' + Number(r.cost_usd).toFixed(2) : ''}${r.summary ? '<br><span class="hint">' + esc(r.summary) + '</span>' : ''}${r.error ? '<br><span class="hint">' + esc(r.error) + '</span>' : ''}</td></tr>`).join('') + '</table>' : '<span class="hint">No agent runs recorded for this job.</span>';
       } else {
         html = d.buildTail ? `<pre>${esc(d.buildTail)}</pre>` : '<span class="hint">No build log for this job state.</span>';
       }
@@ -324,7 +374,7 @@ async function loadDetail(id, view, quiet) {
 document.addEventListener('click', async (ev) => {
   const t = ev.target.closest('button');
   if (!t) return;
-  if (t.dataset.tab) { tab = t.dataset.tab; safeSet('tab', tab); render(); return; }
+  if (t.dataset.tab) { tab = t.dataset.tab; safeSet('tab', tab); render(); if (tab === 'agents') api('/api/health').then((h) => { health = h; render(); }).catch(() => {}); return; }
   if (t.dataset.view) { loadDetail(Number(t.dataset.id), t.dataset.view); return; }
   const act = t.dataset.act; const id = Number(t.dataset.id);
   if (!act) return;
