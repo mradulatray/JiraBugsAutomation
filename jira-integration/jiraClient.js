@@ -23,7 +23,7 @@ export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalT
   const origin = new URL(baseUrl);
   if (origin.protocol !== 'https:') throw new Error('jira.baseUrl must use https');
 
-  async function request(method, path, { query, body } = {}) {
+  async function request(method, path, { query, body, form, timeout = timeoutMs } = {}) {
     const url = new URL(path, origin);
     if (url.origin !== origin.origin) throw new Error('Refusing cross-origin Jira request');
     for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
@@ -34,24 +34,28 @@ export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalT
       Accept: 'application/json',
     };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (form) headers['X-Atlassian-Token'] = 'no-check'; // required by the attachments endpoint
 
     const res = await fetchImpl(url, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: form ?? (body === undefined ? undefined : JSON.stringify(body)),
       redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(timeout),
     });
 
     if (!res.ok) {
       const ra = Number(res.headers.get('retry-after'));
       // 400 = a workflow validator / field rule; its errorMessages (e.g. "Please update the Work Category")
-      // are what the user needs to see. Only that array, clipped - never the rest of the body.
+      // are what the user needs to see, plus the per-field `errors` map on create ("components: ...").
+      // Only those, clipped - never the rest of the body.
       let detail;
       if (res.status === 400) {
         try {
-          const m = JSON.parse((await res.text()).slice(0, 20_000)).errorMessages;
-          detail = Array.isArray(m) ? m.filter((x) => typeof x === 'string').join('; ').slice(0, 200) || undefined : undefined;
+          const j = JSON.parse((await res.text()).slice(0, 20_000));
+          const m = (Array.isArray(j.errorMessages) ? j.errorMessages : []).filter((x) => typeof x === 'string');
+          for (const [k, v] of Object.entries(j.errors && typeof j.errors === 'object' ? j.errors : {})) if (typeof v === 'string') m.push(`${k}: ${v}`);
+          detail = m.join('; ').slice(0, 400) || undefined;
         } catch {}
       } else {
         await res.body?.cancel().catch(() => {});
@@ -181,5 +185,52 @@ export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalT
     return { set: true, current: child ? `${value} / ${child}` : value };
   }
 
-  return { searchIssues, getIssue, getChangelog, getComments, addComment, getTransitions, transitionTo, setOptionIfEmpty, myself, browseUrl: (key) => new URL(`/browse/${key}`, origin).href };
+  const assertProject = (p) => {
+    if (typeof p !== 'string' || !/^[A-Z][A-Z0-9_]{1,30}$/.test(p)) throw new Error(`Invalid project key: ${String(p).slice(0, 40)}`);
+  };
+
+  /** Component names of a project. */
+  async function getComponents(project) {
+    assertProject(project);
+    return ((await request('GET', `/rest/api/3/project/${project}/components`)) ?? []).map((c) => c.name).filter(Boolean);
+  }
+
+  /** Fields on the create screen of project + issue type id (required flag, schema, allowed values). */
+  async function getCreateMeta(project, issueTypeId) {
+    assertProject(project);
+    if (!/^\d+$/.test(String(issueTypeId))) throw new Error('Invalid issue type id');
+    const r = await request('GET', `/rest/api/3/issue/createmeta/${project}/issuetypes/${issueTypeId}`, { query: { maxResults: 200 } });
+    return r?.fields ?? r?.values ?? [];
+  }
+
+  /** Creates an issue from a ready `fields` object; returns { id, key }. */
+  async function createIssue(fields) {
+    const r = await request('POST', '/rest/api/3/issue', { body: { fields } });
+    return { id: r?.id, key: r?.key };
+  }
+
+  /** Users that can be assigned issues in the project, matching `query` (name or email). */
+  async function searchAssignableUsers(project, query, { maxResults = 10 } = {}) {
+    assertProject(project);
+    const r = await request('GET', '/rest/api/3/user/assignable/search', { query: { project, query, maxResults } });
+    return (r ?? []).filter((u) => u?.accountId && u.active !== false).map((u) => ({ accountId: u.accountId, displayName: u.displayName ?? u.accountId }));
+  }
+
+  /** "Relates" (or another link type) between two issues. */
+  async function linkIssues(fromKey, toKey, type = 'Relates') {
+    assertIssueKey(fromKey);
+    assertIssueKey(toKey);
+    await request('POST', '/rest/api/3/issueLink', { body: { type: { name: type }, outwardIssue: { key: fromKey }, inwardIssue: { key: toKey } } });
+  }
+
+  /** Uploads one file (Buffer) as an attachment. */
+  async function addAttachment(key, { filename, contentType, data }) {
+    assertIssueKey(key);
+    const form = new FormData();
+    form.append('file', new Blob([data], { type: contentType || 'application/octet-stream' }), filename);
+    const r = await request('POST', `/rest/api/3/issue/${key}/attachments`, { form, timeout: 120_000 });
+    return (r ?? []).map((a) => ({ id: a.id, filename: a.filename, size: a.size }));
+  }
+
+  return { getComponents, getCreateMeta, createIssue, searchAssignableUsers, linkIssues, addAttachment, searchIssues, getIssue, getChangelog, getComments, addComment, getTransitions, transitionTo, setOptionIfEmpty, myself, browseUrl: (key) => new URL(`/browse/${key}`, origin).href };
 }

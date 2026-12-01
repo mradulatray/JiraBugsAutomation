@@ -160,5 +160,90 @@
   },
   "staging": {
     "mode": "manual"
+  },
+  "ticketCreator": {
+    "enabled": true,
+    "issueTypes": {
+      "Bug": {
+        "id": "1",
+        "summaryMax": 100
+      },
+      "Story": {
+        "id": "7",
+        "summaryMax": 150
+      }
+    },
+    "label": "Logged-by-Agent",
+    "projects": {
+      "NGRES": {
+        "name": "NG-Resman-MNJ",
+        "useFor": "Job seeker bugs found in staging / QA / testing",
+        "componentsRequired": false
+      },
+      "NGBUGS": {
+        "name": "NaukriGulfBugs",
+        "useFor": "Live / production bugs (job seeker or recruiter)",
+        "componentsRequired": true
+      }
+    },
+    "severity": {
+      "field": "customfield_10306",
+      "map": {
+        "S1": "Blocker",
+        "S2": "Major",
+        "S3": "Normal",
+        "S4": "Trivial"
+      }
+    },
+    "priorities": [
+      "P1",
+      "P2",
+      "P3",
+      "P4"
+    ],
+    "assignees": [
+      {
+        "name": "Aayushi Nautiyal",
+        "accountId": "557058:96d440aa-b217-4248-8b86-4f0457bb4158",
+        "covers": "Job seeker web (frontend and backend)"
+      },
+      {
+        "name": "Mohit Vaish",
+        "accountId": "70121:0c6c7bee-54c4-40f3-98d7-b61351ee2afc",
+        "covers": "Mobile apps (Android, iOS)"
+      },
+      {
+        "name": "Nikhil Jain",
+        "accountId": "557058:46431e4a-9908-4d2e-bec1-a4f9aac7c004",
+        "covers": "Recruiter (frontend and backend)"
+      }
+    ],
+    "optionalFields": {
+      "Bug": [
+        "Platform (List )",
+        "Bug Category",
+        "Device Name",
+        "Operating System",
+        "Browser",
+        "Environment AmbitionBox"
+      ],
+      "Story": [
+        "Story Points",
+        "Work Category"
+      ]
+    },
+    "duplicateThreshold": 70,
+    "draft": {
+      "model": "",
+      "maxBudgetUsd": 1,
+      "timeoutSec": 240,
+      "maxConcurrent": 2
+    },
+    "attachments": {
+      "maxMb": 20
+    },
+    "questions": {
+      "max": 6
+    }
   }
 }

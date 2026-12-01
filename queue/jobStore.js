@@ -76,9 +76,26 @@ export function openJobStore(dbPath) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_knowledge_kind ON knowledge(kind, created_at);
+    -- Tickets created from the portal's "Create ticket" tab.
+    CREATE TABLE IF NOT EXISTS created_tickets (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      issue_key   TEXT NOT NULL UNIQUE,
+      issue_type  TEXT NOT NULL DEFAULT 'Bug',
+      project     TEXT NOT NULL,
+      summary     TEXT NOT NULL,
+      assignee    TEXT,
+      priority    TEXT,
+      severity    TEXT,
+      auto_fix    INTEGER NOT NULL DEFAULT 0,
+      job_id      INTEGER,
+      attachments INTEGER NOT NULL DEFAULT 0,
+      created_at  TEXT NOT NULL
+    );
   `);
   const have = new Set(db.prepare('PRAGMA table_info(jobs)').all().map((c) => c.name));
   for (const [col, type] of Object.entries(ADDED_COLUMNS)) if (!have.has(col)) db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${type}`);
+  const haveT = new Set(db.prepare('PRAGMA table_info(created_tickets)').all().map((c) => c.name));
+  if (!haveT.has('issue_type')) db.exec("ALTER TABLE created_tickets ADD COLUMN issue_type TEXT NOT NULL DEFAULT 'Bug'");
 
   const stmt = {
     insertDelivery: db.prepare('INSERT OR IGNORE INTO deliveries (delivery_id, received_at) VALUES (?, ?)'),
@@ -216,6 +233,18 @@ export function openJobStore(dbPath) {
     return db.prepare(`SELECT * FROM jobs WHERE state IN (${inList(states)}) ORDER BY id`).all();
   }
 
+  function recordCreatedTicket({ issueKey, issueType = 'Bug', project, summary, assignee = null, priority = null, severity = null, autoFix = false }) {
+    db.prepare('INSERT OR IGNORE INTO created_tickets (issue_key, issue_type, project, summary, assignee, priority, severity, auto_fix, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(issueKey, issueType, project, summary, assignee, priority, severity, autoFix ? 1 : 0, nowIso());
+    return getCreatedTicket(issueKey);
+  }
+  const getCreatedTicket = (issueKey) => db.prepare('SELECT * FROM created_tickets WHERE issue_key = ?').get(issueKey);
+  const listCreatedTickets = (limit = 50) => db.prepare('SELECT * FROM created_tickets ORDER BY id DESC LIMIT ?').all(limit);
+  function updateCreatedTicket(issueKey, { jobId, addAttachments } = {}) {
+    if (jobId !== undefined) db.prepare('UPDATE created_tickets SET job_id = ? WHERE issue_key = ?').run(jobId, issueKey);
+    if (addAttachments) db.prepare('UPDATE created_tickets SET attachments = attachments + ? WHERE issue_key = ?').run(addAttachments, issueKey);
+  }
+
   /** On boot: anything that was mid-flight is marked INTERRUPTED (never auto-resumed). */
   function recoverInterrupted() {
     return stmt.transient.all().map((job) => transition(job.id, 'INTERRUPTED', { note: 'service restarted during processing' }));
@@ -236,6 +265,10 @@ export function openJobStore(dbPath) {
     listKnowledge,
     hasKnowledge,
     recoverInterrupted,
+    recordCreatedTicket,
+    getCreatedTicket,
+    listCreatedTickets,
+    updateCreatedTicket,
     getJob: (id) => stmt.byId.get(id),
     listJobs: (limit = 20) => stmt.list.all(limit),
     jobEvents: (id) => stmt.events.all(id),

@@ -81,6 +81,11 @@ export function createReconciler({ config, jira, jobStore, logger, killSwitch, n
     const histories = await jira.getChangelog(key);
     const v = evaluatePolledIssue(issue, histories, { accountId, projects, issueTypes, maxEventAgeSec, now: now() });
     if (!v.accept) return { issueKey: v.issueKey ?? key, status: 'ignored', reason: v.reason };
+    // Created in the portal's "Create ticket" tab with auto-fix off: the creator chose not to start a fix.
+    // A later re-assignment (trigger 'assigned') still starts one as usual.
+    if (v.trigger === 'created_assigned' && jobStore.getCreatedTicket?.(v.issueKey)?.auto_fix === 0) {
+      return { issueKey: v.issueKey, status: 'ignored', reason: 'portal_ticket_without_autofix' };
+    }
     if (dryRun) return { issueKey: v.issueKey, status: 'would_enqueue', trigger: v.trigger, dedupeKey: v.dedupeKey };
     const r = jobStore.enqueue({ issueKey: v.issueKey, issueId: v.issueId, source, dedupeKey: v.dedupeKey });
     if (r.status === 'enqueued') logger.info(`${source}.enqueued`, { issueKey: v.issueKey, jobId: r.job.id, trigger: v.trigger });

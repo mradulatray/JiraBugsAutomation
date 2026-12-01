@@ -74,6 +74,32 @@ exits: NEEDS_INFO (agent's question in `ngauto show`), VALIDATION_FAILED, FAILED
 **Portal:** open http://127.0.0.1:8787/ (this Mac only) — all jobs, current step, Claude's questions with an
 answer box (posted to Jira as your comment, then re-queued), Retry/Cancel, ticket, code diff and build log.
 
+### Create ticket tab (portal → Jira NGRES / NGBUGS, Bug or Story)
+
+Portal tab **Create ticket** turns a plain description into a complete Jira **Bug** or **Story**:
+
+```
+type (Auto / Bug / Story) + description + optional hints (environment / platform / project)
+  → "Next: ask me what's missing": Claude reads it and asks ≤ 6 questions only about missing facts
+     (bug: env, platform/device, steps, expected/actual, error, frequency, impact;
+      story: user, goal/benefit, scope, acceptance criteria, epic, tracking, priority) — options to click or free text
+  → Claude drafts (claude -p, NO tools, empty dir, ticketCreator.draft.maxBudgetUsd cap; ~10 s, ~$0.08 per step)
+     Bug:   "[Platform] - summary" ≤100, description, steps, expected/actual, P1-P4, S1-S4, assignee, components
+     Story: summary ≤150, user story, description, acceptance criteria, priority, epic, (optional) assignee, components
+     + every field Jira requires for that project + type, read live from Jira (createmeta), e.g.
+       Story → Epic Link + Tracking Requirements (required), Story Points / Work Category (optional)
+       Bug   → Platform (List), Bug Category, Device, OS, Browser (optional, ticketCreator.optionalFields)
+  → you edit every field (values limited to what Jira allows; epic search; Jira user search)
+  → duplicate check in the same project + type (≥ duplicateThreshold 70% must be confirmed; optional "relates to" link)
+  → confirm → created with label Logged-by-Agent → attachments uploaded
+  → Bugs only: optional auto-fix (assigned to you in jira.projects) → Claude fix → Draft MR pipeline
+```
+"Draft now" skips the questions; "Fill in manually" skips Claude. Several tickets in one text become separate cards.
+A required Jira field the form can't fill (e.g. a user picker) is shown as a blocker instead of failing in Jira.
+A portal bug assigned to you with auto-fix **off** is not picked up by the poller (a later re-assignment still is).
+Settings: `ticketCreator` in `config/default.json` (projects, issue type ids, severity field/map, assignees,
+optionalFields, threshold, questions.max, draft model/budget, attachment size).
+
 `ngauto show <id>` shows history, the question/error and the workspace (agent-*.json, build-*.log);
 `ngauto retry <id>` re-queues; `ngauto cancel <id>`; `ngauto kill` aborts a running agent/build.
 

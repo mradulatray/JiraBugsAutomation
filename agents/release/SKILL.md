@@ -1,7 +1,7 @@
 # Release agent (code-driven)
 
 Existing, unchanged behaviour, now documented as an agent:
-- `gitlab-integration/publisher.js` - push `bugfix/*`, open/update the **Draft** MR, post the analysis comment (once per commit).
+- `gitlab-integration/publisher.js` - push `bugfix/*` / `feature/*`, open/update the **Draft** MR, post the analysis comment (once per commit).
 - `gitlab-integration/mrWatcher.js` - follow the MR; after **a human merges it in GitLab**: optional beta1 tag (Jenkins debug build), Jira comment, Jira status, memory record, cleanup.
 
 ## Human approval gateway

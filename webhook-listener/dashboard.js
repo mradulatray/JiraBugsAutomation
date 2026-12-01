@@ -12,6 +12,7 @@ import { parseClaudeOutput } from '../agent-runner/claudeAgent.js';
 import { TRANSIENT_STATES } from '../queue/stateMachine.js';
 import { CLEANABLE_STATES, WATCHED_STATES } from '../gitlab-integration/mrWatcher.js';
 import { readAnalysis } from '../agent-runner/report.js';
+import { mountTicketRoutes } from '../ticket-creator/routes.js';
 
 const execFileAsync = promisify(execFile);
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -34,7 +35,7 @@ function tail(file, maxBytes) {
   return buf.subarray(Math.max(0, buf.length - maxBytes)).toString('utf8');
 }
 
-export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner, watcher = null, logger, mrEnabled = false }) {
+export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner, watcher = null, logger, mrEnabled = false, ticketDeps = {} }) {
   const proxyHeader = config.server.trustProxyHeader;
   const base = config.gitlab.defaultTargetBranch;
   const wsDir = (key) => path.join(config.paths.workspaces, key);
@@ -54,10 +55,10 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
 
   const r = express.Router();
   r.use(localOnly);
-  r.use(express.json({ limit: '32kb' }));
+  r.use(express.json({ limit: '64kb' }));
 
   r.get('/', (req, res) => {
-    res.set('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'");
+    res.set('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'");
     res.type('html').send(readFileSync(PAGE));
   });
 
@@ -240,6 +241,9 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     logger.info('portal.answer', { jobId: job.id, issueKey: job.issue_key, chars: text.length });
     res.json(view(j));
   }));
+
+  // "Create ticket" tab (Jira bug creation with Claude drafting)
+  mountTicketRoutes(r, { config, jira, jobStore, killSwitch, runner, logger, ...ticketDeps });
 
   app.use(r);
 }

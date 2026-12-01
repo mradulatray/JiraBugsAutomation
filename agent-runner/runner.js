@@ -24,7 +24,7 @@ import { BOT_MARK, nextAgentRun } from '../gitlab-integration/mrWatcher.js';
 import { writeTicket } from '../jira-integration/ticketBuilder.js';
 import { TRANSIENT_STATES } from '../queue/stateMachine.js';
 import { createAgents, readEvidence } from './agents.js';
-import { developerPrompt, investigatorPrompt, reviewerPrompt, reviewFeedbackPrompt, riskPrompt, securityPrompt, testFailurePrompt, ticketTitle } from './context.js';
+import { developerPrompt, investigatorPrompt, reviewerPrompt, reviewFeedbackPrompt, riskPrompt, securityPrompt, testFailurePrompt, ticketKind, ticketTitle } from './context.js';
 import { formatMemory, searchKnowledge } from './knowledge.js';
 import { createQaRunner, discoverTests, selectTests } from './qa.js';
 import { buildMrReport, jiraRiskLines, readAnalysis, REPORT_MARK } from './report.js';
@@ -158,7 +158,9 @@ export function createAgentRunner({
     const ticketFile = await writeTicket({ jira, config, issueKey: key });
     const ticketMarkdown = readFileSync(ticketFile, 'utf8');
     const issue = await jira.getIssue(key, { fields: ['summary'] });
-    const { worktree, branch } = await workspace.prepare({ repoPath: config.repo.path, workspaceDir, issueKey: key, summary: issue?.fields?.summary, base, signal });
+    // Story -> feature/<KEY>-…, Bug -> bugfix/<KEY>-… (type read from the ticket written just above)
+    const kind = ticketKind(ticketMarkdown);
+    const { worktree, branch } = await workspace.prepare({ repoPath: config.repo.path, workspaceDir, issueKey: key, summary: issue?.fields?.summary, base, signal, kind });
 
     job = step(job, 'ANALYZING', { patch: { branch, target_branch: base }, note: branch });
     notify(`${key}: fixing`, `Claude is working on ${branch}`);
@@ -306,6 +308,7 @@ export function createAgentRunner({
     const tgt = job.target_branch || base;
     const ticketMd = existsSync(path.join(workspaceDir, 'TICKET.md')) ? readFileSync(path.join(workspaceDir, 'TICKET.md'), 'utf8') : '';
     const title = ticketTitle(ticketMd) || key;
+    const kind = ticketKind(ticketMd);
     const inv = readEvidence(workspaceDir, 'investigator');
     const dev = readFixResult(workspaceDir);
     const analysis = { startedAt: new Date().toISOString(), investigator: inv, review: { status: 'skipped', rounds: [] }, limitations: [] };
@@ -315,7 +318,7 @@ export function createAgentRunner({
       const maxRounds = agents.settings('reviewer').maxRounds ?? 2;
       for (let round = 1; ; round++) {
         const diff = await workspace.diff(worktree, tgt);
-        const r = await agents.invoke('reviewer', { job, cwd: worktree, prompt: reviewerPrompt({ title, inv, dev, diff, round }), workspaceDir, signal });
+        const r = await agents.invoke('reviewer', { job, cwd: worktree, prompt: reviewerPrompt({ title, inv, dev, diff, round, kind }), workspaceDir, signal });
         if (r.status !== 'ok') {
           Object.assign(analysis.review, { status: 'failed', error: r.error });
           break;
@@ -363,7 +366,7 @@ export function createAgentRunner({
     analysis.files = files;
     const settle = async (name, prompt) => (agents.enabled(name) ? agents.invoke(name, { job, cwd: worktree, prompt, workspaceDir, signal }) : { status: 'skipped' });
     const [risk, sec] = await Promise.allSettled([
-      settle('risk', riskPrompt({ title, inv, dev, diff, diffStat, review: analysis.review })),
+      settle('risk', riskPrompt({ title, inv, dev, diff, diffStat, review: analysis.review, kind })),
       settle('security', securityPrompt({ diff, files })),
     ]);
     for (const x of [risk, sec]) if (x.status === 'rejected' && x.reason?.aborted) throw x.reason;

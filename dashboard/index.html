@@ -91,6 +91,38 @@
   table.hist td:first-child { color: var(--muted); white-space: nowrap; }
   .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; font-weight: 600; max-width: calc(100% - 32px); z-index: 5; }
   .banner { max-width: 1000px; margin: 12px auto 0; padding: 10px 14px; border-radius: 8px; background: var(--bad-bg); color: var(--bad); font-weight: 600; }
+  /* Create ticket tab */
+  .h2 { margin: 0 0 2px; font-size: 16px; }
+  .in { width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font: inherit; }
+  textarea.in { margin-top: 0; min-height: 70px; }
+  .in:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .hints { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+  .form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+  .f { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .f.w2 { grid-column: span 2; } .f.w4 { grid-column: 1 / -1; }
+  .lbl { font-size: 12px; font-weight: 600; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+  .lbl .req { color: var(--bad); }
+  .counter.over { color: var(--bad); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; background: var(--idle-bg); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+  .chip.on { background: var(--run-bg); border-color: var(--accent); color: var(--run); font-weight: 600; }
+  .chip.on:not(.sel)::after { content: " ×"; }
+  .qa { margin-top: 10px; display: grid; gap: 4px; }
+  .opts { display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow: auto; }
+  .userlist { display: flex; flex-wrap: wrap; gap: 6px; }
+  .dup { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--line); }
+  .dup:first-of-type { border-top: 0; }
+  .dup .body { flex: 1; min-width: 0; }
+  .score { font-weight: 700; font-size: 12px; padding: 1px 8px; border-radius: 999px; white-space: nowrap; color: var(--idle); background: var(--idle-bg); }
+  .score.hi { color: var(--bad); background: var(--bad-bg); } .score.mid { color: var(--warn); background: var(--warn-bg); }
+  .check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; cursor: pointer; }
+  .check input { margin-top: 3px; }
+  .thumbs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .thumb { position: relative; width: 84px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+  .thumb .pv { width: 84px; height: 64px; border-radius: 6px; border: 1px solid var(--line); background: var(--code-bg); object-fit: cover; display: flex; align-items: center; justify-content: center; font-weight: 700; }
+  .thumb button { position: absolute; top: 2px; right: 2px; border: 0; border-radius: 50%; width: 20px; height: 20px; background: var(--text); color: var(--bg); cursor: pointer; line-height: 1; }
+  table.hist.tk td:first-child { color: inherit; }
+  @media (max-width: 700px) { .form { grid-template-columns: 1fr 1fr; } .f.w2 { grid-column: 1 / -1; } .hints { grid-template-columns: 1fr; } }
   @media (max-width: 560px) { .steplabels { display: none; } }
 </style>
 </head>
@@ -127,6 +159,7 @@ const TABS = [
   ['done', 'Done', (j) => ['MERGED', 'MR_CLOSED', 'CANCELLED'].includes(j.state)],
   ['all', 'All', () => true],
   ['agents', 'Agents', () => false],
+  ['create', 'Create ticket', () => false],
 ];
 
 let tab = safeGet('tab') || 'needs';
@@ -159,7 +192,8 @@ async function api(path, body) {
 function renderTabs() {
   document.getElementById('tabs').innerHTML = TABS.map(([id, name, f]) => {
     const n = jobs.filter(f).length;
-    return `<button role="tab" data-tab="${id}" aria-selected="${tab === id}">${name}<span class="n ${id === 'needs' && n ? 'hot' : ''}">${n}</span></button>`;
+    const count = ['agents', 'create'].includes(id) ? '' : `<span class="n ${id === 'needs' && n ? 'hot' : ''}">${n}</span>`;
+    return `<button role="tab" data-tab="${id}" aria-selected="${tab === id}">${name}${count}</button>`;
   }).join('');
 }
 
@@ -246,7 +280,7 @@ function card(j) {
     + (j.canPublish ? `<button class="btn${j.state === 'VALIDATED' ? ' primary' : ''}" data-act="publish" data-id="${j.id}" title="Push the branch and open/update the Draft MR">${j.mrUrl ? 'Update MR' : 'Create MR'}</button>` : '')
     + (j.canBeta ? `<button class="btn primary" data-act="beta" data-id="${j.id}" title="Create the next vX.Y.N-beta1 tag on the merge commit: Jenkins builds a debug IPA and sends it to Firebase testers">Start debug build (beta1)</button>` : '')
     + (j.canRetryPostMerge ? `<button class="btn" data-act="postmerge" data-id="${j.id}" title="Run the failed after-merge steps again">Retry failed steps</button>` : '')
-    + (j.canCleanup ? `<button class="btn" data-act="cleanup" data-id="${j.id}" title="Delete this job's copy of the repo and its local bugfix branch (history stays)">Clean up</button>` : '');
+    + (j.canCleanup ? `<button class="btn" data-act="cleanup" data-id="${j.id}" title="Delete this job's copy of the repo and its local bugfix/feature branch (history stays)">Clean up</button>` : '');
   if (j.canFixReview) {
     body += `<textarea data-draft="r${j.id}" placeholder="Optional: extra instructions for Claude about the review…" aria-label="Review instructions for ${esc(j.key)}">${esc(drafts['r' + j.id] || '')}</textarea>
       <div class="actions">
@@ -294,6 +328,7 @@ function card(j) {
 function render() {
   renderTabs();
   if (tab === 'agents') { document.getElementById('list').innerHTML = healthHtml(); return; }
+  if (tab === 'create') { renderCreate(); return; }
   const f = TABS.find((t) => t[0] === tab)[2];
   const list = jobs.filter(f);
   const el = document.getElementById('list');
@@ -324,7 +359,7 @@ async function refresh() {
     if (json !== lastJson) {
       lastJson = json; jobs = list;
       const typing = document.activeElement?.dataset?.draft;
-      if (!typing) render(); else renderTabs();
+      if (!typing && tab !== 'create') render(); else renderTabs();
       for (const id of Object.keys(open)) if (open[id]) loadDetail(Number(id), detailCache[id]?.view || 'history', true);
     }
   } catch (e) {
@@ -374,13 +409,14 @@ async function loadDetail(id, view, quiet) {
 document.addEventListener('click', async (ev) => {
   const t = ev.target.closest('button');
   if (!t) return;
-  if (t.dataset.tab) { tab = t.dataset.tab; safeSet('tab', tab); render(); if (tab === 'agents') api('/api/health').then((h) => { health = h; render(); }).catch(() => {}); return; }
+  if (t.dataset.tc) { tcClick(t); return; }
+  if (t.dataset.tab) { tab = t.dataset.tab; safeSet('tab', tab); if (tab === 'create') tcOpen(); render(); if (tab === 'agents') api('/api/health').then((h) => { health = h; render(); }).catch(() => {}); return; }
   if (t.dataset.view) { loadDetail(Number(t.dataset.id), t.dataset.view); return; }
   const act = t.dataset.act; const id = Number(t.dataset.id);
   if (!act) return;
   if (act === 'cancel' && !confirm(`Cancel job #${id}?`)) return;
   if (act === 'beta' && !confirm('Create the next beta1 tag? Jenkins will build a debug IPA and send it to the Firebase testers.')) return;
-  if (act === 'cleanup' && !confirm(`Delete job #${id}'s copy of the repo and its local bugfix branch? Unpushed commits on it are lost.`)) return;
+  if (act === 'cleanup' && !confirm(`Delete job #${id}'s copy of the repo and its local bugfix/feature branch? Unpushed commits on it are lost.`)) return;
   let body = {};
   if (act === 'answer') {
     const text = (drafts[id] || '').trim();
@@ -405,9 +441,498 @@ document.addEventListener('toggle', (ev) => {
   if (ev.target.open) loadDetail(Number(id), detailCache[id]?.view || 'history');
 }, true);
 
+// ---------------- Create ticket tab ----------------
+const TC = { meta: null, metaError: null, type: '', text: '', hints: { environment: '', platform: '', project: '' }, busy: null, q: null, cards: [], history: null, comps: {}, fields: {} };
+let tcSeq = 0;
+try { const saved = JSON.parse(safeGet('tc.cards') || '[]'); if (Array.isArray(saved)) TC.cards = saved.filter((c) => c && c.t && !c.created).map((c) => ({ ...c, uid: ++tcSeq, files: [], busy: false, links: c.links || [], epicResults: [], userResults: [], t: { extra: {}, issueType: 'Bug', userStory: '', acceptance: '', epicKey: '', epicSummary: '', ...c.t } })); } catch {}
+try { TC.text = safeGet('tc.text') || ''; TC.type = safeGet('tc.type') || ''; } catch {}
+function tcSave() {
+  clearTimeout(tcSave.t);
+  tcSave.t = setTimeout(() => {
+    safeSet('tc.cards', JSON.stringify(TC.cards.filter((c) => !c.created).map(({ files, busy, userResults, epicResults, userTimer, epicTimer, ...c }) => c)));
+    safeSet('tc.text', TC.text); safeSet('tc.type', TC.type);
+  }, 400);
+}
+const tcCard = (uid) => TC.cards.find((c) => c.uid === Number(uid));
+const sevLabel = (k) => (TC.meta?.severities.find((s) => s.key === k)?.label) || k;
+const PRIO = { P1: 'P1 · Critical', P2: 'P2 · High', P3: 'P3 · Medium', P4: 'P4 · Low' };
+const fkey = (c) => `${c.t.project}|${c.t.issueType}`;
+const planOf = (c) => { const p = TC.fields[fkey(c)]; return p && typeof p === 'object' ? p : null; };
+const sumMax = (type) => TC.meta?.issueTypes.find((t) => t.key === type)?.summaryMax || 100;
+
+async function tcOpen() {
+  if (!TC.meta) {
+    try { TC.meta = await api('/api/tickets/meta'); TC.metaError = null; } catch (e) { TC.metaError = e.message; }
+  }
+  tcLoadHistory();
+  for (const c of TC.cards) { tcComps(c.t.project); tcFields(c); }
+  if (tab === 'create') renderCreate();
+}
+async function tcLoadHistory() {
+  try { TC.history = await api('/api/tickets'); } catch { TC.history = TC.history || []; }
+  const el = document.querySelector('[data-part="history"]'); if (el) el.innerHTML = tcHistoryHtml();
+}
+async function tcComps(project, fresh) {
+  if (!project || (TC.comps[project] && !fresh && TC.comps[project] !== 'error')) return;
+  TC.comps[project] = 'loading';
+  try { TC.comps[project] = (await api('/api/tickets/components?project=' + encodeURIComponent(project) + (fresh ? '&fresh=1' : ''))).components; }
+  catch (e) { TC.comps[project] = 'error'; toast('Components: ' + e.message); }
+  for (const c of TC.cards) if (c.t.project === project && !c.created) { tcPart(c, 'compsel'); tcPart(c, 'compopts'); }
+}
+/** Jira's create rules for the card's project + type (extra fields, epic, required components). */
+async function tcFields(c, fresh) {
+  const k = fkey(c);
+  if (TC.fields[k] && !fresh && TC.fields[k] !== 'error') return;
+  TC.fields[k] = 'loading';
+  try { TC.fields[k] = await api(`/api/tickets/fields?project=${encodeURIComponent(c.t.project)}&type=${encodeURIComponent(c.t.issueType)}${fresh ? '&fresh=1' : ''}`); }
+  catch (e) { TC.fields[k] = 'error'; toast('Jira fields: ' + e.message); }
+  for (const x of TC.cards) if (fkey(x) === k && !x.created) { tcPart(x, 'extra'); tcPart(x, 'epic'); tcPart(x, 'complbl'); }
+}
+
+function newCard(t, extra = {}) {
+  const m = TC.meta;
+  const proj = t.project || TC.hints.project || m?.projects[0]?.key || '';
+  const base = { issueType: TC.type || 'Bug', summary: '', description: '', steps: '', expected: '', actual: '', userStory: '', acceptance: '', priority: 'P3', severity: 'S3', assigneeId: '', assigneeName: '', components: [], keywords: '', epicKey: '', epicSummary: '', extra: {} };
+  return { uid: ++tcSeq, t: { ...base, ...t, project: proj, extra: { ...(t.extra || {}) } }, note: '', question: '', dups: null, links: [], allowDup: false, autoFix: false, files: [], compFilter: '', userQ: '', userResults: [], epicQ: '', epicResults: [], busy: false, created: null, error: null, ...extra, dupKey: `${t.summary || ''}|${t.actual || t.userStory || ''}` };
+}
+
+function canAutoFix(c) {
+  const m = TC.meta; if (!m) return false;
+  return (m.autoFix.types || ['Bug']).includes(c.t.issueType) && m.autoFix.available && m.me && c.t.assigneeId === m.me && m.autoFix.projects.includes(c.t.project);
+}
+const likelyDups = (c) => (c.dups?.matches || []).filter((d) => d.likely);
+const opt = (v, label, cur) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(label)}</option>`;
+
+// ----- HTML -----
+function renderCreate() {
+  const el = document.getElementById('list');
+  const m = TC.meta;
+  if (!m) { el.innerHTML = TC.metaError ? `<div class="banner">Could not load the ticket form: ${esc(TC.metaError)}</div>` : '<div class="empty">Loading…</div>'; return; }
+  const n = TC.cards.filter((c) => !c.created).length;
+  let i = 0;
+  const cards = TC.cards.map((c) => (c.created ? tcCreatedHtml(c) : tcCardHtml(c, ++i, n))).join('');
+  el.innerHTML = tcComposeHtml() + cards + `<article class="card"><div class="top"><h3 class="h2" style="flex:1">Created from this portal</h3><button class="btn" data-tc="history">Refresh</button></div><div data-part="history">${tcHistoryHtml()}</div></article>`;
+}
+
+function tcComposeHtml() {
+  const m = TC.meta;
+  const warn = !m.jiraReady ? '<div class="box e"><h3>Jira not connected</h3><p>Set jira.baseUrl, jira.email and the jira-api-token secret, then restart the service.</p></div>' : '';
+  const off = TC.busy || !m.jiraReady || m.killed;
+  const typeBtn = (v, label) => `<button class="chip ${TC.type === v ? 'on sel' : ''}" data-tc="type" data-v="${v}" aria-pressed="${TC.type === v}">${label}</button>`;
+  const q = TC.q;
+  const questions = q ? `<div class="box q" style="margin-top:12px"><h3>${q.questions.length ? `A few questions for a complete ${esc(q.issueType)}` : 'Nothing missing'}</h3>
+      ${q.questions.length ? '<p class="hint">Answer what you know; leave the rest blank.</p>' : `<p>Your description already covers what a ${esc(q.issueType)} needs.</p>`}
+      ${q.questions.map((x) => `<div class="qa"><b>${esc(x.question)}</b>${x.why ? ` <span class="hint">· ${esc(x.why)}</span>` : ''}
+        ${x.options.length ? `<div class="chips" style="margin:4px 0">${x.options.map((o) => `<button class="chip ${q.answers[x.id] === o ? 'on sel' : ''}" data-tc="qopt" data-q="${x.id}" data-v="${esc(o)}">${esc(o)}</button>`).join('')}</div>` : ''}
+        <input class="in" data-qa="${x.id}" value="${esc(q.answers[x.id] || '')}" placeholder="Your answer…" autocomplete="off"></div>`).join('')}
+      <div class="actions"><button class="btn primary" data-tc="draftq" ${off ? 'disabled' : ''}>${TC.busy === 'draft' ? 'Drafting…' : `Draft the ${esc(q.issueType)}`}</button><button class="btn" data-tc="qback">Back</button></div></div>` : '';
+  return `<article class="card">
+    <h2 class="h2">Create a Jira ticket</h2>
+    <p class="hint" style="margin:0">Describe it the way you'd tell a colleague. Claude asks for anything missing, drafts the ${m.projects.map((p) => p.key).join(' / ')} ticket with every field Jira needs, you review it, then create it.</p>
+    ${warn}
+    <div class="chips" style="margin-top:12px" role="group" aria-label="Ticket type">${typeBtn('', 'Auto-detect')}${m.issueTypes.map((t) => typeBtn(t.key, t.key)).join('')}</div>
+    <textarea class="in" style="margin-top:10px" rows="5" data-tcf="text" aria-label="Ticket description" placeholder="${TC.type === 'Story' ? 'Job seekers should be able to save a job search and get an alert when new matching jobs are posted…' : 'On staging, Android app crashes when I tap Apply on a job from search results.'}&#10;&#10;Several tickets? Separate them with a blank line or number them.">${esc(TC.text)}</textarea>
+    <div class="hints">
+      <label class="f"><span class="lbl">Environment</span><select class="in" data-tch="environment">${opt('', 'Auto-detect', TC.hints.environment)}${opt('Live / production', 'Live / production → NGBUGS', TC.hints.environment)}${opt('Staging / QA', 'Staging / QA', TC.hints.environment)}</select></label>
+      <label class="f"><span class="lbl">Platform</span><select class="in" data-tch="platform">${opt('', 'Auto-detect', TC.hints.platform)}${['Android', 'iOS', 'Desktop', 'mSite'].map((p) => opt(p, p, TC.hints.platform)).join('')}</select></label>
+      <label class="f"><span class="lbl">Project</span><select class="in" data-tch="project">${opt('', 'Auto', TC.hints.project)}${m.projects.map((p) => opt(p.key, `${p.key} · ${p.useFor}`, TC.hints.project)).join('')}</select></label>
+    </div>
+    ${q ? '' : `<div class="actions">
+      <button class="btn primary" data-tc="ask" ${off ? 'disabled' : ''}>${TC.busy === 'questions' ? 'Reading…' : 'Next: ask me what’s missing'}</button>
+      <button class="btn" data-tc="draft" ${off ? 'disabled' : ''}>${TC.busy === 'draft' ? 'Drafting…' : 'Draft now (no questions)'}</button>
+      <button class="btn" data-tc="blank" ${!m.jiraReady ? 'disabled' : ''}>Fill in manually</button>
+    </div>`}
+    ${questions}
+    <p class="hint" data-part="tcstatus">${m.killed ? 'Kill switch is active: Claude is off.' : TC.busy ? 'Claude is working…' : ''}</p>
+  </article>`;
+}
+
+function tcCardHtml(c, i, n) {
+  const m = TC.meta; const t = c.t; const story = t.issueType === 'Story';
+  const fld = (f, label, inner, w = '', req = true) => `<label class="f ${w}"><span class="lbl"><span>${label}${req ? ' <span class="req">*</span>' : ''}</span>${f === 'summary' ? `<span class="counter ${t.summary.length > sumMax(t.issueType) ? 'over' : ''}" data-part="counter-${c.uid}">${t.summary.length}/${sumMax(t.issueType)}</span>` : ''}</span>${inner}</label>`;
+  const assignees = m.assignees.slice();
+  if (t.assigneeId && !assignees.some((a) => a.accountId === t.assigneeId)) assignees.push({ name: t.assigneeName || t.assigneeId, accountId: t.assigneeId });
+  const ta = (f, rows) => `<textarea class="in" rows="${rows}" data-c="${c.uid}" data-f="${f}">${esc(t[f])}</textarea>`;
+  return `<article class="card" data-tcard="${c.uid}">
+    <div class="top"><div class="title"><b>${n > 1 ? `Ticket ${i} of ${n}` : 'New ticket'}</b> <span class="hint">· draft, not in Jira yet</span></div>
+      <button class="btn" data-tc="discard" data-c="${c.uid}">Discard</button></div>
+    ${c.question ? `<div class="box q"><h3>Claude's question</h3><p>${esc(c.question)}</p><p class="hint">Fix the fields below if the guess is wrong.</p></div>` : ''}
+    ${c.note ? `<div class="box p"><h3>Note</h3><p>${esc(c.note)}</p></div>` : ''}
+    <div class="form">
+      ${fld('issueType', 'Type', `<select class="in" data-c="${c.uid}" data-f="issueType">${m.issueTypes.map((x) => opt(x.key, x.key, t.issueType)).join('')}</select>`)}
+      ${fld('project', 'Project', `<select class="in" data-c="${c.uid}" data-f="project">${m.projects.map((p) => opt(p.key, `${p.key} · ${p.name}`, t.project)).join('')}</select>`)}
+      ${fld('priority', 'Priority', `<select class="in" data-c="${c.uid}" data-f="priority">${m.priorities.map((p) => opt(p, PRIO[p] || p, t.priority)).join('')}</select>`)}
+      ${story ? fld('assignee', 'Assignee', `<select class="in" data-c="${c.uid}" data-f="assigneeId">${opt('', 'Unassigned', t.assigneeId)}${assignees.map((a) => opt(a.accountId, a.name + (a.accountId === m.me ? ' (you)' : ''), t.assigneeId)).join('')}</select>`, '', false)
+        : fld('severity', 'Severity', `<select class="in" data-c="${c.uid}" data-f="severity">${m.severities.map((s) => opt(s.key, `${s.key} · ${s.label}`, t.severity)).join('')}</select>`)}
+      ${story ? '' : fld('assignee', 'Assignee', `<select class="in" data-c="${c.uid}" data-f="assigneeId">${opt('', 'Choose…', t.assigneeId)}${assignees.map((a) => opt(a.accountId, a.name + (a.accountId === m.me ? ' (you)' : ''), t.assigneeId)).join('')}</select>`, 'w2')}
+      <div class="f ${story ? 'w4' : 'w2'}"><span class="lbl"><span>Find another assignee in Jira</span></span>
+        <input class="in" data-c="${c.uid}" data-f="userQ" value="${esc(c.userQ)}" placeholder="Type a name or email…" autocomplete="off">
+        <div class="userlist" data-part="users-${c.uid}">${tcUsersHtml(c)}</div></div>
+      ${fld('summary', 'Summary', `<input class="in" data-c="${c.uid}" data-f="summary" value="${esc(t.summary)}" maxlength="200" placeholder="${story ? 'Save job search with new-job alerts' : '[Android] - Apply button unresponsive on job details page'}">`, 'w4')}
+      ${story ? `<div class="f w4" data-part="epic-${c.uid}">${tcEpicHtml(c)}</div>` : ''}
+      <div class="f w4"><span class="lbl" data-part="complbl-${c.uid}">${tcCompLblHtml(c)}</span>
+        <div class="chips" data-part="compsel-${c.uid}">${tcCompSelHtml(c)}</div>
+        <input class="in" data-c="${c.uid}" data-f="compFilter" value="${esc(c.compFilter)}" placeholder="Filter components…" autocomplete="off">
+        <div class="opts" data-part="compopts-${c.uid}">${tcCompOptsHtml(c)}</div></div>
+      ${story ? fld('userStory', 'User story <span class="hint">(As a … I want … so that …)</span>', ta('userStory', 2), 'w4') : ''}
+      ${fld('description', 'Description', ta('description', 4), 'w4')}
+      ${story ? fld('acceptance', 'Acceptance criteria <span class="hint">(one per line)</span>', ta('acceptance', 4), 'w4')
+        : `${fld('steps', 'Steps to reproduce <span class="hint">(one per line)</span>', ta('steps', 4), 'w4')}${fld('expected', 'Expected result', ta('expected', 2), 'w2')}${fld('actual', 'Actual result', ta('actual', 2), 'w2')}`}
+      <div class="f w4" data-part="extra-${c.uid}">${tcExtraHtml(c)}</div>
+      <div class="f w4"><span class="lbl"><span>Attachments <span class="hint">(screenshots, recordings, logs · max ${m.maxAttachmentMb} MB each)</span></span></span>
+        <input type="file" multiple data-c="${c.uid}" data-f="files" accept="${esc(m.attachmentTypes.join(','))}">
+        <div class="thumbs" data-part="files-${c.uid}">${tcFilesHtml(c)}</div></div>
+    </div>
+    <div data-part="dups-${c.uid}">${tcDupsHtml(c)}</div>
+    <div data-part="af-${c.uid}">${tcAutoFixHtml(c)}</div>
+    <div data-part="err-${c.uid}">${c.error ? `<div class="box e"><h3>Not created</h3><p>${esc(c.error)}</p></div>` : ''}</div>
+    <div class="actions">
+      <button class="btn primary" data-tc="create" data-c="${c.uid}" ${c.busy ? 'disabled' : ''}>${c.busy ? 'Creating…' : `Create ${esc(t.issueType)} in ${esc(t.project)}`}</button>
+      <button class="btn" data-tc="dups" data-c="${c.uid}">Check duplicates</button>
+      <span class="hint">Label <b>${esc(m.label)}</b> is added automatically.</span>
+    </div>
+  </article>`;
+}
+
+function tcCompLblHtml(c) {
+  const p = planOf(c);
+  return `<span>Components${p?.componentsRequired ? ' <span class="req">*</span>' : ''}</span><span>${esc(c.t.project)}</span>`;
+}
+function tcEpicHtml(c) {
+  const p = TC.fields[fkey(c)];
+  if (p === 'loading' || p === undefined) return '<span class="hint">Loading Jira fields…</span>';
+  const ep = planOf(c)?.epic;
+  if (!ep) return '';
+  const cur = c.t.epicKey ? `<button class="chip on" data-tc="epicdel" data-c="${c.uid}" title="Remove">${esc(c.t.epicKey)}${c.t.epicSummary ? ' · ' + esc(c.t.epicSummary) : ''}</button>` : '<span class="hint">None chosen</span>';
+  const res = (c.epicResults || []).filter((e) => e.key !== c.t.epicKey).map((e) => `<button class="chip" data-tc="epicpick" data-c="${c.uid}" data-k="${esc(e.key)}" data-s="${esc(e.summary)}">${esc(e.key)} · ${esc(e.summary)}</button>`).join('');
+  return `<span class="lbl"><span>Epic${ep.required ? ' <span class="req">*</span>' : ''}</span><span class="hint">${ep.required ? 'Jira requires an epic for stories' : ''}</span></span>
+    <div class="chips">${cur}</div>
+    <input class="in" data-c="${c.uid}" data-f="epicQ" value="${esc(c.epicQ)}" placeholder="Search open epics by name or key (empty = recent)…" autocomplete="off">
+    <div class="opts" data-part="epicres-${c.uid}">${res}</div>`;
+}
+function tcExtraHtml(c) {
+  const p = TC.fields[fkey(c)];
+  if (p === 'loading' || p === undefined) return '<span class="hint">Loading Jira fields…</span>';
+  if (p === 'error') return `<button class="btn" data-tc="fieldsreload" data-c="${c.uid}">Retry loading Jira fields</button>`;
+  const ex = c.t.extra;
+  const block = p.blockers.length ? `<div class="box e"><h3>Can't be created here</h3><p>Jira requires: ${esc(p.blockers.join(', '))}. Create this one in Jira.</p></div>` : '';
+  if (!p.extras.length) return block;
+  const one = (f) => {
+    const v = ex[f.id]; const attrs = `data-c="${c.uid}" data-x="extra" data-fid="${esc(f.id)}"`;
+    let inner;
+    if (f.kind === 'option') inner = `<select class="in" ${attrs}>${opt('', '—', v || '')}${f.allowed.map((a) => opt(a.value, a.value, v)).join('')}</select>`;
+    else if (f.kind === 'multi') inner = `<div class="chips">${f.allowed.map((a) => `<button class="chip ${(v || []).includes(a.value) ? 'on sel' : ''}" data-tc="multi" data-c="${c.uid}" data-fid="${esc(f.id)}" data-v="${esc(a.value)}">${esc(a.value)}</button>`).join('')}</div>`;
+    else if (f.kind === 'cascade') {
+      const par = f.allowed.find((a) => a.value === v?.value);
+      inner = `<div style="display:flex;gap:6px"><select class="in" ${attrs} data-part2="parent">${opt('', '—', v?.value || '')}${f.allowed.map((a) => opt(a.value, a.value, v?.value)).join('')}</select>
+        ${par?.children.length ? `<select class="in" ${attrs} data-part2="child">${opt('', '—', v?.child || '')}${par.children.map((ch) => opt(ch, ch, v?.child)).join('')}</select>` : ''}</div>`;
+    } else if (f.kind === 'textarea') inner = `<textarea class="in" rows="2" ${attrs}>${esc(v || '')}</textarea>`;
+    else if (f.kind === 'labels') inner = `<input class="in" ${attrs} value="${esc((v || []).join ? v.join(', ') : v || '')}" placeholder="comma separated">`;
+    else inner = `<input class="in" ${attrs} type="${f.kind === 'number' ? 'number' : f.kind === 'date' ? 'date' : 'text'}" value="${esc(v ?? '')}">`;
+    return `<div class="f ${['multi', 'textarea'].includes(f.kind) ? 'w4' : 'w2'}"><span class="lbl"><span>${esc(f.name)}${f.required ? ' <span class="req">*</span>' : ''}</span></span>${inner}</div>`;
+  };
+  return `${block}<span class="lbl"><span>Jira fields for ${esc(c.t.project)} ${esc(c.t.issueType)}</span><span class="hint">from Jira's rules · <span class="req">*</span> required</span></span><div class="form" style="margin-top:4px">${p.extras.map(one).join('')}</div>`;
+}
+function tcUsersHtml(c) {
+  return (c.userResults || []).map((u) => `<button class="chip" data-tc="pickuser" data-c="${c.uid}" data-id="${esc(u.accountId)}" data-name="${esc(u.displayName)}">${esc(u.displayName)}</button>`).join('') || (c.userQ && c.userQ.length >= 2 ? '<span class="hint">No match yet…</span>' : '');
+}
+function tcCompSelHtml(c) {
+  return c.t.components.map((n) => `<button class="chip on" data-tc="compdel" data-c="${c.uid}" data-name="${esc(n)}" title="Remove">${esc(n)}</button>`).join('') || '<span class="hint">None selected</span>';
+}
+function tcCompOptsHtml(c) {
+  const list = TC.comps[c.t.project];
+  if (list === 'loading' || list === undefined) return '<span class="hint">Loading components…</span>';
+  if (list === 'error') return `<button class="btn" data-tc="compreload" data-c="${c.uid}">Retry loading components</button>`;
+  const q = c.compFilter.trim().toLowerCase();
+  const avail = list.filter((n) => !c.t.components.includes(n) && (!q || n.toLowerCase().includes(q)));
+  return avail.slice(0, 40).map((n) => `<button class="chip" data-tc="compadd" data-c="${c.uid}" data-name="${esc(n)}">${esc(n)}</button>`).join('') + (avail.length > 40 ? `<span class="hint">+${avail.length - 40} more, type to filter</span>` : '') || '<span class="hint">No components match.</span>';
+}
+function tcFilesHtml(c) {
+  return c.files.map((f, i) => {
+    const img = f.file.type.startsWith('image/');
+    return `<div class="thumb">${img ? `<img class="pv" src="${f.url}" alt="">` : `<div class="pv">${esc((f.file.name.split('.').pop() || '').toUpperCase())}</div>`}${c.created ? '' : `<button data-tc="filedel" data-c="${c.uid}" data-i="${i}" aria-label="Remove ${esc(f.file.name)}">×</button>`}<div>${esc(f.file.name)}</div>${f.status ? `<div>${esc(f.status)}</div>` : ''}</div>`;
+  }).join('');
+}
+function tcDupsHtml(c) {
+  const d = c.dups;
+  if (!d) return '';
+  if (d.loading) return '<div class="box p"><h3>Duplicate check</h3><p>Searching Jira…</p></div>';
+  if (d.error) return `<div class="box p"><h3>Duplicate check</h3><p>Search failed: ${esc(d.error)}. You can still create the ticket.</p></div>`;
+  if (!d.matches.length) return `<div class="box a"><h3>Duplicate check</h3><p>No similar ${esc(c.t.issueType.toLowerCase())}s found in ${esc(c.t.project)}.</p></div>`;
+  const th = TC.meta.duplicateThreshold;
+  const rows = d.matches.map((x) => `<div class="dup"><span class="score ${x.score >= th ? 'hi' : x.score >= 50 ? 'mid' : ''}">${x.score}%</span>
+    <div class="body"><a class="key" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.key)}</a> <span class="hint">${esc(x.status)} · ${esc(x.created)}</span><br>${esc(x.summary)}
+    ${x.shared?.length ? `<div class="hint">Shared words: ${esc(x.shared.join(', '))}</div>` : ''}
+    <label class="check"><input type="checkbox" data-c="${c.uid}" data-x="link" data-key="${esc(x.key)}" ${c.links.includes(x.key) ? 'checked' : ''}> Link the new ticket to ${esc(x.key)} (relates to)</label></div></div>`).join('');
+  const hot = likelyDups(c).length;
+  return `<div class="box ${hot ? 'q' : 'p'}"><h3>${hot ? `Possible duplicate${hot > 1 ? 's' : ''} (${th}%+ similar)` : 'Similar tickets'}</h3>${rows}
+    ${hot ? `<label class="check" style="margin-top:6px"><input type="checkbox" data-c="${c.uid}" data-x="allowDup" ${c.allowDup ? 'checked' : ''}> <b>This is a different ticket — create it anyway</b></label>` : ''}</div>`;
+}
+function tcAutoFixHtml(c) {
+  const m = TC.meta;
+  const story = c.t.issueType === 'Story';
+  if (canAutoFix(c)) return `<label class="check box p"><input type="checkbox" data-c="${c.uid}" data-x="autoFix" ${c.autoFix ? 'checked' : ''}> <span><b>Start Claude ${story ? 'implementation' : 'auto-fix'} after creating</b><br><span class="hint">Claude ${story ? 'implements the story' : 'fix'} → Xcode build → review &amp; tests → Draft MR, like a ticket assigned to you in Jira. Leave off if this is not for the iOS app.</span></span></label>`;
+  if (m.me && c.t.assigneeId === m.me && !(m.autoFix.types || ['Bug']).includes(c.t.issueType)) return `<p class="hint">Auto-fix watches ${esc((m.autoFix.types || ['Bug']).join(', '))} tickets only.</p>`;
+  if (m.me && c.t.assigneeId === m.me && !m.autoFix.available) return '<p class="hint">Auto-fix is unavailable: the agent runner is off.</p>';
+  if (m.me && c.t.assigneeId === m.me) return `<p class="hint">Auto-fix only watches ${esc(m.autoFix.projects.join(', '))}.</p>`;
+  return '';
+}
+function tcCreatedHtml(c) {
+  const r = c.created; const t = c.t;
+  return `<article class="card" data-tcard="${c.uid}">
+    <div class="top"><div class="title"><a class="key" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${esc(r.key)}</a> <span class="t">${esc(t.summary)}</span>
+      <div class="meta">${esc(t.issueType)} · ${esc(t.project)} · ${esc(t.priority)}${t.issueType === 'Bug' ? ` · ${esc(t.severity)} ${esc(sevLabel(t.severity))}` : ''}${t.epicKey ? ` · epic ${esc(t.epicKey)}` : ''} · ${esc(t.assigneeName || 'unassigned')}</div></div>
+      <span class="pill s-ok">Created</span></div>
+    <div class="box a"><h3>Logged</h3><p><a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${esc(r.url)}</a>
+🔗 <a href="${esc(r.loggedUrl)}" target="_blank" rel="noopener noreferrer">View logged tickets in ${esc(t.project)}</a>${r.jobId ? `\nAuto-fix: job #${r.jobId} queued — follow it in the “In progress” tab.` : ''}</p></div>
+    ${c.files.length ? `<div class="box p"><h3>Attachments</h3><div class="thumbs" data-part="files-${c.uid}">${tcFilesHtml(c)}</div></div>` : ''}
+    ${r.warnings?.length ? `<div class="box q"><h3>Heads-up</h3><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+    <div class="actions"><button class="btn" data-tc="dismiss" data-c="${c.uid}">Close</button></div>
+  </article>`;
+}
+function tcHistoryHtml() {
+  const h = TC.history;
+  if (!h) return '<span class="hint">Loading…</span>';
+  if (!h.length) return '<span class="hint">Nothing created here yet.</span>';
+  const job = (x) => (x.jobId ? `job #${x.jobId}${x.jobState ? ' · ' + esc((LABEL[x.jobState] || [x.jobState])[0]) : ''}` : x.autoFix ? 'queued' : '—');
+  return `<table class="hist tk"><tr><td class="hint">Ticket</td><td class="hint">Type</td><td class="hint">Summary</td><td class="hint">Assignee</td><td class="hint">P / S</td><td class="hint">Auto-fix</td><td class="hint">Created</td></tr>${h.map((x) => `<tr>
+    <td><a class="key" href="${esc(x.url || '#')}" target="_blank" rel="noopener noreferrer">${esc(x.key)}</a></td><td>${esc(x.type)}</td>
+    <td>${esc(x.summary)}${x.attachments ? ` <span class="hint">· ${x.attachments} file${x.attachments > 1 ? 's' : ''}</span>` : ''}</td>
+    <td>${esc(x.assignee || '')}</td><td>${esc(x.priority || '')}${x.severity ? ' / ' + esc(x.severity) : ''}</td><td>${job(x)}</td><td title="${esc(x.createdAt)}">${ago(x.createdAt)}</td></tr>`).join('')}</table>`;
+}
+function tcPart(c, name) {
+  const gen = { compsel: tcCompSelHtml, compopts: tcCompOptsHtml, complbl: tcCompLblHtml, users: tcUsersHtml, files: tcFilesHtml, dups: tcDupsHtml, af: tcAutoFixHtml, extra: tcExtraHtml, epic: tcEpicHtml }[name];
+  const el = document.querySelector(`[data-part="${name}-${c.uid}"]`);
+  if (el && gen) el.innerHTML = gen(c);
+}
+
+// ----- actions -----
+const splitLines = (s) => String(s || '').split('\n').map((x) => x.trim()).filter(Boolean);
+function tcPayload(c) {
+  return { ...c.t, steps: splitLines(c.t.steps), acceptance: splitLines(c.t.acceptance), links: c.links };
+}
+async function tcCheckDups(c) {
+  if (!c.t.summary.trim() && !c.t.actual.trim() && !c.t.userStory.trim()) { c.dups = null; tcPart(c, 'dups'); return; }
+  const seq = (c.dupSeq = (c.dupSeq || 0) + 1);
+  c.dups = { loading: true }; tcPart(c, 'dups');
+  try {
+    const r = await api('/api/tickets/duplicates', tcPayload(c));
+    if (seq !== c.dupSeq) return;
+    c.dups = { matches: r.matches };
+    c.links = c.links.filter((k) => r.matches.some((x) => x.key === k));
+  } catch (e) { if (seq === c.dupSeq) c.dups = { error: e.message }; }
+  tcPart(c, 'dups'); tcSave();
+}
+/** Starts a Claude job and polls it; returns the finished result. */
+async function tcRun(kind, body) {
+  TC.busy = kind; renderCreate();
+  try {
+    const { id } = await api(kind === 'questions' ? '/api/tickets/questions' : '/api/tickets/draft', body);
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const d = await api('/api/tickets/draft/' + id);
+      const st = document.querySelector('[data-part="tcstatus"]');
+      if (st) st.textContent = `${kind === 'questions' ? 'Claude is reading your description' : 'Claude is drafting'}… ${d.elapsedSec} s`;
+      if (d.status === 'running') continue;
+      if (d.status === 'error') throw new Error(d.error);
+      return d;
+    }
+  } finally { TC.busy = null; }
+}
+function tcInput() {
+  const text = TC.text.trim();
+  if (text.length < 5) { toast('Describe the ticket first.'); return null; }
+  return { text, type: TC.type, hints: TC.hints };
+}
+async function tcAsk() {
+  const input = tcInput(); if (!input) return;
+  try {
+    const d = await tcRun('questions', input);
+    TC.q = { issueType: d.issueType, questions: d.questions, answers: {} };
+    if (!d.questions.length) toast('Nothing important is missing.');
+  } catch (e) { toast('Failed: ' + e.message); }
+  renderCreate();
+  document.querySelector('[data-qa]')?.focus();
+}
+async function tcDraft(withAnswers) {
+  const input = tcInput(); if (!input) return;
+  if (withAnswers && TC.q) {
+    input.type = TC.type || TC.q.issueType;
+    input.answers = TC.q.questions.map((x) => ({ question: x.question, answer: (TC.q.answers[x.id] || '').trim() })).filter((a) => a.answer);
+  }
+  try {
+    const d = await tcRun('draft', input);
+    const cards = d.drafts.map((x) => newCard({ ...x, steps: (x.steps || []).join('\n'), acceptance: (x.acceptance || []).join('\n') }, { note: x.note || '', question: x.question || '', dups: x.duplicateError ? { error: x.duplicateError } : { matches: x.duplicates || [] } }));
+    TC.cards.push(...cards);
+    cards.forEach((c) => { tcComps(c.t.project); tcFields(c); });
+    TC.text = ''; TC.q = null;
+    toast(`Drafted ${cards.length} ticket${cards.length > 1 ? 's' : ''}${d.costUsd ? ` · $${Number(d.costUsd).toFixed(3)}` : ''}. Review and create.`);
+  } catch (e) { toast('Drafting failed: ' + e.message); }
+  tcSave(); renderCreate();
+}
+function tcMissing(c) {
+  const t = c.t; const p = planOf(c); const story = t.issueType === 'Story';
+  const need = story
+    ? [['summary', t.summary], ['user story', t.userStory], ['description', t.description], ['acceptance criteria', splitLines(t.acceptance).length]]
+    : [['summary', t.summary], ['description', t.description], ['steps', splitLines(t.steps).length], ['expected result', t.expected], ['actual result', t.actual], ['assignee', t.assigneeId]];
+  const out = need.filter(([, v]) => !v || (typeof v === 'string' && !v.trim())).map(([k]) => k);
+  if (p?.componentsRequired && !t.components.length) out.push('component');
+  if (p?.epic?.required && !t.epicKey) out.push('epic');
+  for (const f of p?.extras || []) {
+    const v = t.extra[f.id];
+    if (f.required && (v === undefined || v === '' || (Array.isArray(v) && !v.length) || (f.kind === 'cascade' && !v?.value))) out.push(f.name);
+  }
+  return out;
+}
+async function tcCreate(c) {
+  const t = c.t;
+  const showErr = (msg) => { c.error = msg; const el = document.querySelector(`[data-part="err-${c.uid}"]`); if (el) { el.innerHTML = `<div class="box e"><h3>Not created</h3><p>${esc(msg)}</p></div>`; el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } };
+  if (!planOf(c)) { toast('Still loading Jira’s fields for this project…'); tcFields(c); return; }
+  if (planOf(c).blockers.length) { showErr('Jira requires fields this form can’t fill: ' + planOf(c).blockers.join(', ')); return; }
+  const missing = tcMissing(c);
+  if (missing.length) { showErr('Fill in: ' + missing.join(', ')); return; }
+  if (t.summary.length > sumMax(t.issueType)) { toast(`Summary is over ${sumMax(t.issueType)} characters.`); return; }
+  if (likelyDups(c).length && !c.allowDup) { toast('Possible duplicate: tick “create it anyway” or open the existing ticket.'); document.querySelector(`[data-part="dups-${c.uid}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  const lines = [`Create this ${t.issueType} in ${t.project}?`, '', t.summary, `Assignee: ${t.assigneeName || t.assigneeId || 'unassigned'}`, `${t.priority}${t.issueType === 'Bug' ? ` · ${t.severity} (${sevLabel(t.severity)})` : ''}`, `Components: ${t.components.join(', ') || 'none'}`];
+  if (t.epicKey) lines.push(`Epic: ${t.epicKey}${t.epicSummary ? ' ' + t.epicSummary : ''}`);
+  for (const f of planOf(c).extras) { const v = t.extra[f.id]; if (v !== undefined && v !== '' && !(Array.isArray(v) && !v.length)) lines.push(`${f.name}: ${Array.isArray(v) ? v.join(', ') : typeof v === 'object' ? [v.value, v.child].filter(Boolean).join(' / ') : String(v).slice(0, 60)}`); }
+  if (c.links.length) lines.push(`Linked to: ${c.links.join(', ')}`);
+  if (c.files.length) lines.push(`Attachments: ${c.files.length}`);
+  if (c.autoFix && canAutoFix(c)) lines.push('', 'Then start the Claude auto-fix (Draft MR).');
+  if (!confirm(lines.join('\n'))) return;
+  c.busy = true; c.error = null; renderCreate();
+  try {
+    const r = await api('/api/tickets', { ...tcPayload(c), autoFix: Boolean(c.autoFix && canAutoFix(c)) });
+    c.created = r; c.busy = false; renderCreate(); tcSave();
+    for (const f of c.files) {
+      f.status = 'Uploading…'; tcPart(c, 'files');
+      try {
+        const res = await fetch(`/api/tickets/${encodeURIComponent(r.key)}/attachments`, { method: 'POST', headers: { 'x-ngauto-ui': '1', 'content-type': 'application/octet-stream', 'x-filename': encodeURIComponent(f.file.name), 'x-content-type': f.file.type || '' }, body: f.file });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(d.error || (res.status === 413 ? 'file too large' : 'HTTP ' + res.status));
+        f.status = '✓ attached';
+      } catch (e) { f.status = '✗ ' + e.message; }
+      tcPart(c, 'files');
+    }
+    toast(`Created ${r.key}`);
+    tcLoadHistory();
+    if (r.jobId) { lastJson = ''; refresh(); }
+  } catch (e) { c.busy = false; c.error = e.message; renderCreate(); }
+}
+async function tcEpicSearch(c) {
+  try { c.epicResults = (await api(`/api/tickets/epics?project=${encodeURIComponent(c.t.project)}&q=${encodeURIComponent(c.epicQ.trim())}`)).epics; }
+  catch (e) { c.epicResults = []; toast('Epic search: ' + e.message); }
+  const el = document.querySelector(`[data-part="epicres-${c.uid}"]`);
+  if (el) el.innerHTML = c.epicResults.filter((e) => e.key !== c.t.epicKey).map((e) => `<button class="chip" data-tc="epicpick" data-c="${c.uid}" data-k="${esc(e.key)}" data-s="${esc(e.summary)}">${esc(e.key)} · ${esc(e.summary)}</button>`).join('') || '<span class="hint">No open epic matches.</span>';
+}
+async function tcClick(t) {
+  const act = t.dataset.tc; const c = tcCard(t.dataset.c);
+  if (act === 'type') { TC.type = t.dataset.v; if (TC.q) TC.q = null; tcSave(); renderCreate(); return; }
+  if (act === 'ask') return tcAsk();
+  if (act === 'draft') return tcDraft(false);
+  if (act === 'draftq') return tcDraft(true);
+  if (act === 'qback') { TC.q = null; renderCreate(); return; }
+  if (act === 'qopt') { const q = TC.q; if (!q) return; q.answers[t.dataset.q] = q.answers[t.dataset.q] === t.dataset.v ? '' : t.dataset.v; renderCreate(); return; }
+  if (act === 'blank') { const n = newCard({ project: TC.hints.project || '', issueType: TC.type || 'Bug' }); TC.cards.push(n); tcComps(n.t.project); tcFields(n); tcSave(); renderCreate(); document.querySelector(`[data-tcard="${n.uid}"]`)?.scrollIntoView({ behavior: 'smooth' }); return; }
+  if (act === 'history') return tcLoadHistory();
+  if (!c) return;
+  if (act === 'discard') { if (!confirm('Discard this draft?')) return; c.files.forEach((f) => URL.revokeObjectURL(f.url)); TC.cards = TC.cards.filter((x) => x !== c); tcSave(); renderCreate(); return; }
+  if (act === 'dismiss') { c.files.forEach((f) => URL.revokeObjectURL(f.url)); TC.cards = TC.cards.filter((x) => x !== c); tcSave(); renderCreate(); return; }
+  if (act === 'create') return tcCreate(c);
+  if (act === 'dups') return tcCheckDups(c);
+  if (act === 'compreload') return tcComps(c.t.project, true);
+  if (act === 'fieldsreload') return tcFields(c, true);
+  if (act === 'compadd') { c.t.components.push(t.dataset.name); tcPart(c, 'compsel'); tcPart(c, 'compopts'); tcSave(); return; }
+  if (act === 'compdel') { c.t.components = c.t.components.filter((n) => n !== t.dataset.name); tcPart(c, 'compsel'); tcPart(c, 'compopts'); tcSave(); return; }
+  if (act === 'pickuser') { c.t.assigneeId = t.dataset.id; c.t.assigneeName = t.dataset.name; c.userQ = ''; c.userResults = []; renderCreate(); tcSave(); return; }
+  if (act === 'epicpick') { c.t.epicKey = t.dataset.k; c.t.epicSummary = t.dataset.s; c.epicQ = ''; c.epicResults = []; tcPart(c, 'epic'); tcSave(); return; }
+  if (act === 'epicdel') { c.t.epicKey = ''; c.t.epicSummary = ''; tcPart(c, 'epic'); tcSave(); return; }
+  if (act === 'multi') { const cur = c.t.extra[t.dataset.fid] || []; c.t.extra[t.dataset.fid] = cur.includes(t.dataset.v) ? cur.filter((x) => x !== t.dataset.v) : [...cur, t.dataset.v]; tcPart(c, 'extra'); tcSave(); return; }
+  if (act === 'filedel') { const [f] = c.files.splice(Number(t.dataset.i), 1); if (f) URL.revokeObjectURL(f.url); tcPart(c, 'files'); }
+}
+document.addEventListener('input', (ev) => {
+  const el = ev.target;
+  if (el.dataset?.tcf === 'text') { TC.text = el.value; tcSave(); return; }
+  if (el.dataset?.qa && TC.q) { TC.q.answers[el.dataset.qa] = el.value; return; }
+  const c = el.dataset?.c && tcCard(el.dataset.c);
+  if (!c || el.tagName === 'SELECT' || el.type === 'file') return;
+  if (el.dataset.x === 'extra') {
+    const f = planOf(c)?.extras.find((x) => x.id === el.dataset.fid); if (!f) return;
+    c.t.extra[f.id] = f.kind === 'labels' ? el.value.split(',').map((s) => s.trim()).filter(Boolean) : el.value;
+    tcSave(); return;
+  }
+  const f = el.dataset.f; if (!f) return;
+  if (f === 'compFilter') { c.compFilter = el.value; tcPart(c, 'compopts'); return; }
+  if (f === 'userQ' || f === 'epicQ') {
+    c[f] = el.value; clearTimeout(c[f + 'Timer']);
+    c[f + 'Timer'] = setTimeout(async () => {
+      if (f === 'epicQ') return tcEpicSearch(c);
+      const q = c.userQ.trim();
+      if (q.length < 2) { c.userResults = []; tcPart(c, 'users'); return; }
+      try { c.userResults = (await api(`/api/tickets/users?project=${encodeURIComponent(c.t.project)}&q=${encodeURIComponent(q)}`)).users; } catch (e) { c.userResults = []; toast('User search: ' + e.message); }
+      tcPart(c, 'users');
+    }, 300);
+    return;
+  }
+  c.t[f] = el.value;
+  if (f === 'summary') { const k = document.querySelector(`[data-part="counter-${c.uid}"]`); const max = sumMax(c.t.issueType); if (k) { k.textContent = `${el.value.length}/${max}`; k.classList.toggle('over', el.value.length > max); } }
+  tcSave();
+});
+document.addEventListener('focusin', (ev) => {
+  // empty epic search box: show the recent open epics
+  const el = ev.target; const c = el.dataset?.f === 'epicQ' && tcCard(el.dataset.c);
+  if (c && !c.epicResults?.length) tcEpicSearch(c);
+});
+document.addEventListener('change', (ev) => {
+  const el = ev.target;
+  if (el.dataset?.tch) { TC.hints[el.dataset.tch] = el.value; return; }
+  const c = el.dataset?.c && tcCard(el.dataset.c);
+  if (!c) return;
+  if (el.dataset.x === 'link') { c.links = el.checked ? [...new Set([...c.links, el.dataset.key])] : c.links.filter((k) => k !== el.dataset.key); tcSave(); return; }
+  if (el.dataset.x === 'allowDup') { c.allowDup = el.checked; return; }
+  if (el.dataset.x === 'autoFix') { c.autoFix = el.checked; return; }
+  if (el.dataset.x === 'extra' && el.tagName === 'SELECT') {
+    const f = planOf(c)?.extras.find((x) => x.id === el.dataset.fid); if (!f) return;
+    if (f.kind === 'cascade') {
+      const cur = c.t.extra[f.id] || {};
+      c.t.extra[f.id] = el.dataset.part2 === 'child' ? { value: cur.value, child: el.value } : { value: el.value };
+      tcPart(c, 'extra');
+    } else c.t.extra[f.id] = el.value;
+    tcSave(); return;
+  }
+  const f = el.dataset.f;
+  if (f === 'files') {
+    const m = TC.meta;
+    for (const file of el.files) {
+      const ext = '.' + (file.name.split('.').pop() || '').toLowerCase();
+      if (!m.attachmentTypes.includes(ext)) { toast(`${file.name}: file type not allowed`); continue; }
+      if (file.size > m.maxAttachmentMb * 1048576) { toast(`${file.name}: larger than ${m.maxAttachmentMb} MB`); continue; }
+      c.files.push({ file, url: URL.createObjectURL(file), status: '' });
+    }
+    el.value = ''; tcPart(c, 'files'); return;
+  }
+  if (el.tagName !== 'SELECT') return;
+  c.t[f] = el.value;
+  if (f === 'project' || f === 'issueType') {
+    if (f === 'project') { c.t.components = []; c.compFilter = ''; c.t.epicKey = ''; c.t.epicSummary = ''; c.epicResults = []; tcComps(c.t.project); }
+    c.t.extra = {}; c.links = []; c.allowDup = false;
+    if (c.t.issueType === 'Bug' && !c.t.severity) c.t.severity = 'S3';
+    tcFields(c); renderCreate(); tcCheckDups(c);
+  }
+  if (f === 'assigneeId') { c.t.assigneeName = el.selectedOptions[0]?.textContent.replace(/ \(you\)$/, '') || ''; tcPart(c, 'af'); }
+  tcSave();
+});
+document.addEventListener('focusout', (ev) => {
+  const el = ev.target; const c = el.dataset?.c && tcCard(el.dataset.c);
+  // a changed summary / actual result / user story changes the duplicate search
+  const k = c && `${c.t.summary}|${c.t.actual || c.t.userStory}`;
+  if (c && ['summary', 'actual', 'userStory'].includes(el.dataset.f) && c.dupKey !== k) { c.dupKey = k; tcCheckDups(c); }
+});
+
 refresh();
 setInterval(refresh, 4000);
-setInterval(() => { if (!document.activeElement?.dataset?.draft) document.querySelectorAll('.meta').length && render(); }, 60000);
+setInterval(() => { if (tab !== 'create' && !document.activeElement?.dataset?.draft) document.querySelectorAll('.meta').length && render(); }, 60000);
+if (tab === 'create') tcOpen();
 </script>
 </body>
 </html>

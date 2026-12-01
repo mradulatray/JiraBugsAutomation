@@ -1,5 +1,5 @@
 // Git worktree per issue: the agent never touches the user's own checkout.
-// <workspaces>/<KEY>/repo  -> worktree on bugfix/<KEY>-<slug>, based on origin/<base>
+// <workspaces>/<KEY>/repo  -> worktree on bugfix/<KEY>-<slug> (Story: feature/<KEY>-<slug>), based on origin/<base>
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { childEnv } from './exec.js';
@@ -15,9 +15,12 @@ export function slugify(text, max = 40) {
   return s || 'fix';
 }
 
-export function branchName(issueKey, summary) {
-  return `bugfix/${issueKey}-${slugify(summary)}`;
+export function branchName(issueKey, summary, kind = 'bug') {
+  return `${kind === 'story' ? 'feature' : 'bugfix'}/${issueKey}-${slugify(summary)}`;
 }
+
+/** Branches the automation owns: only these may be pushed or deleted. */
+export const OWN_BRANCH_RE = /^(bugfix|feature)\/[A-Z][A-Z0-9_]+-\d+(-[a-z0-9-]+)?$/;
 
 // Paths the agent must never change (build/release/CI plumbing and agent config).
 // Matched against repo-relative paths.
@@ -49,11 +52,11 @@ export function createWorkspace({ run, git = 'git' }) {
   }
 
   /** Fresh worktree for the issue on a (re)created local branch from origin/<base>. */
-  async function prepare({ repoPath, workspaceDir, issueKey, summary, base, signal }) {
+  async function prepare({ repoPath, workspaceDir, issueKey, summary, base, signal, kind = 'bug' }) {
     if (!existsSync(path.join(repoPath, '.git'))) throw new Error(`repo.path is not a git checkout: ${repoPath}`);
     mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
     const worktree = path.join(workspaceDir, 'repo');
-    const branch = branchName(issueKey, summary);
+    const branch = branchName(issueKey, summary, kind);
 
     await sh(repoPath, ['fetch', '--no-tags', 'origin', base], { signal, timeoutMs: 15 * 60_000 });
     if (existsSync(worktree)) await sh(repoPath, ['worktree', 'remove', '--force', worktree], { signal });
@@ -108,14 +111,14 @@ export function createWorkspace({ run, git = 'git' }) {
   }
 
   /**
-   * Push the issue branch. Only automation-owned branches (bugfix/…) and never a protected one.
+   * Push the issue branch. Only automation-owned branches (bugfix/…, feature/…) and never a protected one.
    * With { remoteUrl, token }: push over HTTPS using the GitLab token as an Authorization header
    * passed via GIT_CONFIG_* env (never in argv or the URL); the saved credential helper is bypassed.
    * Lease = the remote sha we just read, so a commit pushed by someone else in between is never lost;
    * a retry (branch recreated from origin/<base>) intentionally replaces the automation's own branch.
    */
   async function push(worktree, branch, { protectedBranches = [], signal, remoteUrl, token } = {}) {
-    if (!/^bugfix\/[A-Z][A-Z0-9_]+-\d+(-[a-z0-9-]+)?$/.test(branch) || protectedBranches.includes(branch)) {
+    if (!OWN_BRANCH_RE.test(branch) || protectedBranches.includes(branch)) {
       throw new Error(`refusing to push branch "${branch}"`);
     }
     const ref = `refs/heads/${branch}`;
@@ -157,7 +160,7 @@ export function createWorkspace({ run, git = 'git' }) {
   }
 
   /**
-   * Remove an issue's worktree and its local bugfix/ branch (never any other branch).
+   * Remove an issue's worktree and its local bugfix/ or feature/ branch (never any other branch).
    * Small records (TICKET.md, agent-*.json) stay; build logs are trimmed to their last 200 KB.
    * Returns { removedWorktree, deletedBranch, branchKept? }.
    */
@@ -169,7 +172,7 @@ export function createWorkspace({ run, git = 'git' }) {
       out.removedWorktree = true;
     }
     await sh(repoPath, ['worktree', 'prune']);
-    if (branch && /^bugfix\/[A-Z][A-Z0-9_]+-\d+(-[a-z0-9-]+)?$/.test(branch)) {
+    if (branch && OWN_BRANCH_RE.test(branch)) {
       try {
         await sh(repoPath, ['branch', '-D', branch]);
         out.deletedBranch = true;
