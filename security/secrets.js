@@ -7,7 +7,7 @@ import { registerSecret } from './redact.js';
 
 const execFileAsync = promisify(execFile);
 
-export const SECRET_NAMES = Object.freeze(['jira-webhook-secret', 'jira-api-token', 'gitlab-token']);
+export const SECRET_NAMES = Object.freeze(['jira-webhook-secret', 'jira-api-token', 'gitlab-token', 'teams-webhook-url']);
 
 export class MissingSecretError extends Error {
   constructor(name) {

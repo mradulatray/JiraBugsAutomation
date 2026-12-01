@@ -36,7 +36,7 @@ function tail(file, maxBytes) {
   return buf.subarray(Math.max(0, buf.length - maxBytes)).toString('utf8');
 }
 
-export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner, watcher = null, logger, mrEnabled = false, ticketDeps = {} }) {
+export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner, watcher = null, logger, mrEnabled = false, notify = () => {}, ticketDeps = {} }) {
   const proxyHeader = config.server.trustProxyHeader;
   const base = config.gitlab.defaultTargetBranch;
   const wsDir = (key) => path.join(config.paths.workspaces, key);
@@ -275,7 +275,7 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
   }));
 
   // "Create ticket" tab (Jira bug creation with Claude drafting)
-  mountTicketRoutes(r, { config, jira, jobStore, killSwitch, runner, logger, ...ticketDeps });
+  mountTicketRoutes(r, { config, jira, jobStore, killSwitch, runner, logger, notify, ...ticketDeps });
 
   app.use(r);
 }

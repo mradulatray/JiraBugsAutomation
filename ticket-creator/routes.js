@@ -28,7 +28,7 @@ const META_TTL_MS = 30 * 60_000;
 const JOB_TTL_MS = 60 * 60_000;
 const ATTACH_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.mp4', '.mov', '.webm', '.pdf', '.txt', '.log', '.json', '.zip', '.har']);
 
-export function mountTicketRoutes(r, { config, jira, jobStore, killSwitch, runner, logger, run = defaultRun, drafter = null }) {
+export function mountTicketRoutes(r, { config, jira, jobStore, killSwitch, runner, logger, notify = () => {}, run = defaultRun, drafter = null }) {
   const tc = config.ticketCreator;
   if (!tc?.enabled) return;
   const types = ISSUE_TYPES.filter((t) => tc.issueTypes?.[t]);
@@ -276,6 +276,7 @@ export function mountTicketRoutes(r, { config, jira, jobStore, killSwitch, runne
     // Recorded before anything else so the poller sees auto_fix=0 and leaves the issue alone.
     jobStore.recordCreatedTicket({ issueKey: created.key, issueType: t.issueType, project: t.project, summary: t.summary, assignee: t.assigneeName || t.assigneeId || null, priority: t.priority, severity: t.issueType === 'Bug' ? t.severity : null, autoFix: wantFix });
     logger.info('tickets.created', { issueKey: created.key, project: t.project, type: t.issueType, autoFix: wantFix });
+    notify(`${created.key}: ${t.issueType} created`, `${t.summary}${wantFix ? ' · auto-fix queued' : ''}`);
 
     const warnings = [];
     for (const k of t.links) {

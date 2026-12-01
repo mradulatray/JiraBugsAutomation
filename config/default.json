@@ -180,7 +180,7 @@
   },
   "notifications": {
     "channels": [
-      "macos"
+      "teams"
     ]
   },
   "staging": {

@@ -229,6 +229,7 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
           const text = ['Fields Jira required on the way (filled from the merged change):', ...s.transitionAnswered.map((a) => `- ${a.name} ${a.value} — ${a.reason}`), '', `${BOT_MARK} (automated)`].join('\n');
           await jira.addComment(job.issue_key, text).catch((err) => logger.warn('watch.checklist_comment_failed', { jobId: job.id, err }));
         }
+        if (r.done) notify(`${job.issue_key}: Jira status ${r.to}`, `${[r.from, ...r.path].join(' → ')}`);
         return prefix + (r.done ? `Jira status: ${[r.from, ...r.path].join(' → ')}` : `Jira status already ${r.to}`);
       });
     }

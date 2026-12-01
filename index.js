@@ -8,7 +8,7 @@ import { createApp } from './webhook-listener/server.js';
 import { createJiraClient } from './jira-integration/jiraClient.js';
 import { createReconciler } from './jira-integration/reconciler.js';
 import { createAgentRunner } from './agent-runner/runner.js';
-import { createMacNotifier } from './notifications/macos.js';
+import { createNotifier } from './notifications/index.js';
 import { mountDashboard } from './webhook-listener/dashboard.js';
 import { run } from './agent-runner/exec.js';
 import { createWorkspace } from './agent-runner/workspace.js';
@@ -44,7 +44,7 @@ let reconciler = null;
 let runner = null;
 let jira = null;
 let watcher = null;
-const notify = config.notifications?.channels?.includes('macos') ? createMacNotifier({ logger }) : () => {};
+const notify = createNotifier({ config, secrets, logger });
 if (!config.jira.baseUrl || !config.jira.email || !(await secrets.has('jira-api-token'))) {
   logger.warn('jira.client_disabled', { reason: 'needs jira.baseUrl, jira.email and the jira-api-token secret', effect: 'no polling; automation webhooks get 503' });
 } else {
@@ -78,7 +78,7 @@ if (!config.jira.baseUrl || !config.jira.email || !(await secrets.has('jira-api-
 
 const app = createApp({
   config, logger, secrets, jobStore, killSwitch, reconciler,
-  extraRoutes: (a) => mountDashboard(a, { config, jobStore, jira, killSwitch, runner, watcher, logger, mrEnabled: Boolean(runner?.publishes) }),
+  extraRoutes: (a) => mountDashboard(a, { config, jobStore, jira, killSwitch, runner, watcher, logger, notify, mrEnabled: Boolean(runner?.publishes) }),
 });
 const server = app.listen(config.server.port, config.server.host, () => {
   logger.info('service.started', { host: config.server.host, port: server.address().port, env: config.env, pid: process.pid, portal: `http://127.0.0.1:${server.address().port}/` });

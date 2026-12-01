@@ -236,8 +236,13 @@ async function secretSet(name) {
   const svc = config.secrets.keychainService;
   const value = (await readHidden(`Paste value for "${name}" and press Enter: `)).trim();
   if (!value) return fail('Empty value, nothing stored.');
-  // Token charset only: keeps the `security -i` command line unambiguous (no quotes/spaces).
-  if (!/^[A-Za-z0-9._~+/=-]+$/.test(value)) return fail('Value contains unexpected characters (spaces/quotes?). Copy it again with the Copy button.');
+  // Token/URL charset only (no quotes, spaces or backslashes): keeps the `security -i` command line unambiguous.
+  const isUrl = name === 'teams-webhook-url';
+  if (!(isUrl ? /^[A-Za-z0-9._~+/=:?&%#-]+$/ : /^[A-Za-z0-9._~+/=-]+$/).test(value)) return fail('Value contains unexpected characters (spaces/quotes?). Copy it again with the Copy button.');
+  if (isUrl) {
+    const { validTeamsUrl } = await import('../notifications/teams.js');
+    if (!validTeamsUrl(value)) return fail('Not a Teams/Power Automate webhook URL (must be https on webhook.office.com, logic.azure.com or powerplatform.com).');
+  }
   // `security`'s own -w prompt truncates input at 128 chars, so send the command on stdin
   // (`security -i`) instead: the value never appears in argv/ps or shell history.
   const r = spawnSync('/usr/bin/security', ['-i'], { input: `add-generic-password -U -s ${svc} -a ${name} -w "${value}"\n`, encoding: 'utf8' });
@@ -335,6 +340,7 @@ const HELP = `ngauto <command>
   publish <jobId>          push the branch + open/update the Draft MR (needs gitlab-token)
   cancel <jobId>           cancel a job (to stop a RUNNING job use \`ngauto kill\`)
   secret set <name>        store a secret in Keychain (${SECRET_NAMES.join(', ')})
+  notify-test [message]    send a test notification to the Teams channel
   secret generate jira-webhook-secret   create + store a random webhook secret, shown once
   tunnel install|uninstall run the ngrok tunnel as a launchd service (tunnel.domain)
   sign <file>              print the HMAC signature for a local test payload
@@ -342,6 +348,16 @@ const HELP = `ngauto <command>
   ticket <KEY> [--write]   print TICKET.md for an issue (or write it to the workspace)`;
 
 const [cmd, ...args] = process.argv.slice(2);
+/** Sends one test notification to the Teams channel so the setup can be checked. */
+async function notifyTest(text) {
+  const { createTeamsNotifier } = await import('../notifications/teams.js');
+  const secrets = createSecretStore(config);
+  const log = { warn: (e, d) => console.log(`  ${e}${d?.hint ? `: ${d.hint}` : d?.status ? `: HTTP ${d.status}` : d?.err ? `: ${d.err.message}` : ''}`) };
+  const msg = text || 'Test notification from ngauto. If you can read this, notifications work.';
+  const r = await createTeamsNotifier({ getUrl: async () => ((await secrets.has('teams-webhook-url')) ? secrets.get('teams-webhook-url') : null), jiraBaseUrl: config.jira.baseUrl, logger: log })('NGAUTO-1: test notification', msg);
+  console.log(`Teams : ${r.ok ? 'sent ✓ (check the channel)' : `not sent (${r.reason})`}`);
+}
+
 const commands = {
   install,
   uninstall,
@@ -362,6 +378,7 @@ const commands = {
   sign: () => sign(args[0]),
   poll: () => poll(args),
   ticket: () => ticket(args[0], args.slice(1)),
+  'notify-test': () => notifyTest(args.join(' ')),
 };
 
 if (!commands[cmd]) {
