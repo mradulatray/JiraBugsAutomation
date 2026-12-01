@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { mrIid } from './publisher.js';
-import { formatImpact, readFixResult } from '../agent-runner/claudeAgent.js';
+import { impactLines, readFixResult } from '../agent-runner/claudeAgent.js';
 import { jiraRiskLines, readAnalysis } from '../agent-runner/report.js';
 import { TERMINAL_STATES } from '../queue/stateMachine.js';
 
@@ -252,16 +252,13 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
   function mergeComment(job, s) {
     const change = String(s.mrTitle ?? '').replace(/^(Draft:\s*)?/i, '').replace(new RegExp(`^${job.issue_key}:\\s*`), '');
     const lines = [
-      `Fix merged into ${s.targetBranch ?? job.target_branch ?? target}.`,
-      `Merge request: ${s.mrUrl ?? job.mr_url}`,
+      `Merged into ${s.targetBranch ?? job.target_branch ?? target}: ${s.mrUrl ?? job.mr_url}`,
       change ? `Change: ${change}` : null,
-      `Branch: ${job.branch} (merge commit ${String(s.mergeSha ?? '').slice(0, 9)})`,
-      s.betaTag ? `Debug build: tag ${s.betaTag} (Jenkins → Firebase App Distribution)` : null,
+      s.betaTag ? `Debug build: ${s.betaTag}` : null,
       ...(() => {
         const risk = jiraRiskLines(readAnalysis(wsDir(job.issue_key)));
-        if (risk.length) return ['', 'Risk and impact area (please retest):', ...risk];
-        const impact = formatImpact(readFixResult(wsDir(job.issue_key))?.impact);
-        return impact.length ? ['', 'Impact area (please retest):', ...impact] : [];
+        const block = risk.length ? risk : impactLines(readFixResult(wsDir(job.issue_key))?.impact);
+        return block.length ? ['', ...block] : [];
       })(),
       '',
       `${BOT_MARK} (automated)`,

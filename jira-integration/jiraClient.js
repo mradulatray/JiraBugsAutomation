@@ -17,6 +17,39 @@ function assertIssueKey(key) {
   if (typeof key !== 'string' || !ISSUE_KEY_RE.test(key)) throw new Error(`Invalid issue key: ${String(key).slice(0, 40)}`);
 }
 
+/**
+ * One blank-line-separated chunk of a plain-text comment -> ADF blocks:
+ * "- x" lines become a bullet list, "1. x" lines a numbered list, a short line ending in ":" a bold heading,
+ * other lines a paragraph (single newlines kept as line breaks).
+ */
+export function commentBlocks(chunk) {
+  const blocks = [];
+  let para = null;
+  let list = null;
+  const textNode = (t, bold = false) => ({ type: 'text', text: t, ...(bold ? { marks: [{ type: 'strong' }] } : {}) });
+  for (const line of chunk.split('\n')) {
+    const bullet = /^\s*[-*•]\s+(.+)$/.exec(line);
+    const num = /^\s*\d+[.)]\s+(.+)$/.exec(line);
+    if (bullet || num) {
+      const type = bullet ? 'bulletList' : 'orderedList';
+      if (!list || list.type !== type) blocks.push((list = { type, content: [] }));
+      list.content.push({ type: 'listItem', content: [{ type: 'paragraph', content: [textNode((bullet ?? num)[1])] }] });
+      para = null;
+      continue;
+    }
+    list = null;
+    if (/^[^\s].{0,60}:$/.test(line.trim()) && !/https?:/.test(line)) {
+      blocks.push({ type: 'paragraph', content: [textNode(line.trim(), true)] });
+      para = null;
+      continue;
+    }
+    if (!para) blocks.push((para = { type: 'paragraph', content: [] }));
+    else para.content.push({ type: 'hardBreak' });
+    if (line) para.content.push(textNode(line));
+  }
+  return blocks;
+}
+
 export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalThis.fetch, timeoutMs = 15_000, maxBytes = 5 * 1024 * 1024 }) {
   if (!baseUrl) throw new Error('jira.baseUrl is not configured');
   if (!email) throw new Error('jira.email is not configured');
@@ -119,10 +152,7 @@ export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalT
     assertIssueKey(key);
     const paragraphs = String(text).replace(/\r\n/g, '\n').trim().split(/\n{2,}/).filter(Boolean);
     if (!paragraphs.length) throw new Error('Empty comment');
-    const content = paragraphs.map((p) => ({
-      type: 'paragraph',
-      content: p.split('\n').flatMap((line, i) => [...(i ? [{ type: 'hardBreak' }] : []), ...(line ? [{ type: 'text', text: line }] : [])]),
-    }));
+    const content = paragraphs.flatMap(commentBlocks);
     return request('POST', `/rest/api/3/issue/${key}/comment`, { body: { body: { type: 'doc', version: 1, content } } });
   }
 

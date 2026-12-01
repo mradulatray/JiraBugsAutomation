@@ -19,7 +19,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { childEnv, run as defaultRun } from './exec.js';
 import { createWorkspace } from './workspace.js';
-import { claudeArgs, formatImpact, initialPrompt, parseClaudeOutput, readFixResult, retryPrompt, reviewPrompt, saveFixResult } from './claudeAgent.js';
+import { claudeArgs, formatImpact, impactLines, initialPrompt, parseClaudeOutput, readFixResult, retryPrompt, reviewPrompt, saveFixResult } from './claudeAgent.js';
 import { BOT_MARK, nextAgentRun } from '../gitlab-integration/mrWatcher.js';
 import { writeTicket } from '../jira-integration/ticketBuilder.js';
 import { TRANSIENT_STATES } from '../queue/stateMachine.js';
@@ -496,17 +496,13 @@ export function createAgentRunner({
   async function mrReadyComment(job, branch, worktree, mrUrl) {
     try {
       const r = readFixResult(path.dirname(worktree));
-      const impact = formatImpact(r?.impact);
       const text = [
-        `Draft merge request ready for review: ${mrUrl}`,
-        `Branch: ${branch} → ${job.target_branch || base}`,
-        '',
-        r ? `What changed: ${r.summary}` : null,
-        r?.details || null,
+        `Draft MR ready for review: ${mrUrl}`,
+        r?.summary ? `Change: ${r.summary}` : null,
         ...(() => {
           const lines = jiraRiskLines(readAnalysis(path.dirname(worktree)));
-          if (lines.length) return ['', 'Risk and impact area:', ...lines];
-          return impact.length ? ['', 'Impact area:', ...impact] : [];
+          const block = lines.length ? lines : impactLines(r?.impact);
+          return block.length ? ['', ...block] : [];
         })(),
         '',
         `${BOT_MARK} (automated)`,

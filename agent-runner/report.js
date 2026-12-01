@@ -93,15 +93,40 @@ export function mrSummary(analysis) {
 }
 
 /** Plain-text lines for Jira comments (risk + impact). */
+/** Shortens text at a word boundary (never mid-word) and marks the cut with "…". */
+export function clipWords(text, max) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max);
+  const at = cut.lastIndexOf(' ');
+  return `${(at > max * 0.6 ? cut.slice(0, at) : cut).replace(/[\s,;:.(-]+$/, '')}…`;
+}
+
+/** Whole sentences of a text up to `max` chars (at least the first one), so a step keeps its expected result. */
+export function firstSentence(text, max = 170) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const parts = s.split(/(?<=[.!?])\s+(?=[A-Z(])/);
+  let out = parts[0];
+  for (const p of parts.slice(1)) {
+    if (`${out} ${p}`.length > max) break;
+    out = `${out} ${p}`;
+  }
+  return out;
+}
+
+/**
+ * Short risk + impact block for Jira comments: risk level, every impact area, every retest step (each kept short).
+ * Empty when the Risk agent did not run; callers then fall back to the developer's impact (impactLines).
+ */
 export function jiraRiskLines(analysis) {
   const risk = analysis?.risk?.status === 'ok' ? analysis.risk.output : null;
   if (!risk) return [];
-  const pick = (xs) => (xs ?? []).slice(0, 6).map((x) => x.area).join('; ');
+  const areas = [...(risk.direct ?? []), ...(risk.indirect ?? [])].map((x) => clipWords(x.area, 100)).filter(Boolean);
+  const tests = (risk.qaTestCases ?? []).map((c) => clipWords(firstSentence(c), 200)).filter(Boolean);
   return [
-    `Risk: ${risk.riskLevel} - ${String(risk.justification).slice(0, 300)}`,
-    risk.direct?.length ? `- Directly changed: ${pick(risk.direct)}` : null,
-    risk.indirect?.length ? `- Indirectly affected: ${pick(risk.indirect)}` : null,
-    risk.qaTestCases?.length ? `- Please retest: ${risk.qaTestCases.slice(0, 5).join('; ')}` : null,
-    analysis.security?.required && analysis.security.status !== 'ok' ? '- SECURITY REVIEW REQUIRED (automated security check did not complete)' : null,
-  ].filter(Boolean);
+    `Risk: ${risk.riskLevel}`,
+    ...(areas.length ? ['', 'Impact area:', ...areas.map((a) => `- ${a}`)] : []),
+    ...(tests.length ? ['', 'Please retest:', ...tests.map((t, i) => `${i + 1}. ${t}`)] : []),
+    ...(analysis.security?.required && analysis.security.status !== 'ok' ? ['', 'SECURITY REVIEW REQUIRED'] : []),
+  ];
 }

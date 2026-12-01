@@ -175,6 +175,19 @@ function parseImpact(v, clip) {
   return out.areas.length || out.retest.length ? out : null;
 }
 
+/** Developer's impact as a Jira comment block (headings included); used when the Risk agent did not run. */
+export function impactLines(impact) {
+  if (!impact) return [];
+  const short = (s, n) => (s.length > n ? `${s.slice(0, n).replace(/\s+\S*$/, '')}…` : s);
+  const areas = impact.areas.map((a) => `- ${short(a, 100)}`);
+  const tests = impact.retest.map((r, i) => `${i + 1}. ${short(r, 150)}`);
+  return [
+    ...(impact.risk ? [`Risk: ${impact.risk.toUpperCase()}`] : []),
+    ...(areas.length ? ['', 'Impact area:', ...areas] : []),
+    ...(tests.length ? ['', 'Please retest:', ...tests] : []),
+  ].filter((l, i) => !(i === 0 && l === ''));
+}
+
 /** Impact as plain lines (Jira) or Markdown (GitLab). Empty array when unknown. */
 export function formatImpact(impact, { markdown = false } = {}) {
   if (!impact) return [];

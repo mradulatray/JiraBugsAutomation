@@ -151,10 +151,10 @@ test('watcher: merged → Jira comment, Jira status, cleanup (no beta unless aut
   const j = h.store.getJob(job.id);
   assert.equal(j.state, 'MERGED');
   assert.equal(h.calls.comments.length, 1);
-  assert.match(h.calls.comments[0].text, /Fix merged into bug_release/); // the MR's real target, not the config
+  assert.match(h.calls.comments[0].text, /^Merged into bug_release: /); // the MR's real target, not the config
   assert.match(h.calls.comments[0].text, /merge_requests\/80/);
   assert.match(h.calls.comments[0].text, /Change: Guard nil profile/);
-  assert.match(h.calls.comments[0].text, /merge commit abcdef123/);
+  assert.doesNotMatch(h.calls.comments[0].text, /merge commit|Branch:/); // kept minimal
   assert.deepEqual(h.calls.transitions, [{ key: 'NGBUGS-7', to: 'Resolved', via: ['Start [In Dev]'], resolution: 'Fixed' }]);
   assert.equal(h.calls.cleanups.length, 1);
   assert.equal(h.calls.cleanups[0].branch, BRANCH);
@@ -188,7 +188,7 @@ test('watcher: beta.auto tags before the Jira comment; a failing step is retried
   await h.watcher.tick(); // retried on the next tick
   pm = h.watcher.readPostMerge(h.store.getJob(job.id));
   assert.equal(pm.steps.comment.ok, true);
-  assert.match(h.calls.comments[0].text, /Debug build: tag v20\.6\.3-beta1/);
+  assert.match(h.calls.comments[0].text, /Debug build: v20\.6\.3-beta1/);
   assert.equal(h.calls.tags.length, 1);
 
   const h2 = setup({ mr: { state: 'merged', merge_commit_sha: 'abc' }, postMerge: { cleanup: false, jiraTransition: '' }, jiraFail: 99 });
@@ -446,10 +446,10 @@ test('impact area: parsed from Claude, in the MR description, the Draft-MR Jira 
   assert.equal(readFixResult(wsDir).impact.risk, 'low');
   assert.match(created[0].description, /### Impact area\n- \*\*Affected screens\/flows:\*\* Jobs tab job list; Recommended jobs/);
   assert.equal(comments.length, 1);
-  assert.match(comments[0].text, /^Draft merge request ready for review: https:\/\/gitlab\.example\.com/);
-  assert.match(comments[0].text, /Branch: bugfix\/NGBUGS-7-crash → bug_release/);
-  assert.match(comments[0].text, /What changed: Re-enable testing button/);
-  assert.match(comments[0].text, /Impact area:\n- Affected screens\/flows: Jobs tab job list; Recommended jobs\n- Please retest: Testing button opens voice-to-text\n- Risk: low/);
+  assert.match(comments[0].text, /^Draft MR ready for review: https:\/\/gitlab\.example\.com/);
+  assert.match(comments[0].text, /\nChange: Re-enable testing button/);
+  assert.match(comments[0].text, /Risk: LOW\n\nImpact area:\n- Jobs tab job list\n- Recommended jobs\n\nPlease retest:\n1\. Testing button opens voice-to-text/);
+  assert.doesNotMatch(comments[0].text, /Branch:/);
   assert.equal(store.jobEvents(job.id).at(-1).note, 'Jira comment posted (Draft MR + impact area)');
 
   // A failing Jira comment never fails the job.
@@ -469,7 +469,7 @@ test('impact area: parsed from Claude, in the MR description, the Draft-MR Jira 
   const w = createMrWatcher({ config: h.config, gitlab: { getMr: async () => h.state.mr, mrDiscussions: async () => [] }, jira: { addComment: async (k, t) => h.calls.comments.push(t), transitionTo: async () => ({ done: false, to: 'Resolved', path: [] }) }, jobStore: h.store, workspace: { cleanup: async () => ({}) }, logger: nullLogger });
   toMrDraft(h.store);
   await w.tick();
-  assert.match(h.calls.comments[0], /Impact area \(please retest\):\n- Affected screens\/flows: Jobs tab job list; Recommended jobs/);
+  assert.match(h.calls.comments[0], /Impact area:\n- Jobs tab job list\n- Recommended jobs\n\nPlease retest:\n1\. /);
 });
 
 test('Work Category: filled with the default only when empty, before the status move', async () => {

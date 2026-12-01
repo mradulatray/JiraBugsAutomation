@@ -220,7 +220,8 @@ test('orchestrator: investigator → developer → reviewer loop → risk ∥ se
   assert.match(p.calls.notes[0], /✅ `NaukriGulfITTests\/NGJobDetailITCase\/testApply` - \*\*passed\*\*/);
   assert.match(p.calls.notes[0], /Approved by the independent Reviewer agent after 2 round/);
   assert.match(p.calls.notes[0], /Rapid double tap on Apply/);
-  assert.match(p.calls.comments[0], /Risk and impact area:\nRisk: MEDIUM - Shared apply flow[\s\S]*Indirectly affected: Saved jobs apply/);
+  assert.match(p.calls.comments[0], /Risk: MEDIUM\n\nImpact area:\n(- .+\n)*- Saved jobs apply/);
+  assert.doesNotMatch(p.calls.comments[0], /Shared apply flow/); // no long justification in Jira
 
   // Audit: every agent attempt recorded; health aggregates them.
   const runs = p.store.agentRuns(j.id);
@@ -255,7 +256,7 @@ test('orchestrator: optional agents fail independently, security-sensitive chang
   assert.deepEqual(a.qa.notExecuted, [{ what: 'XCTest', reason: 'no existing test class covers the changed code' }]);
   assert.match(p.calls.notes[0], /SECURITY REVIEW REQUIRED/);
   assert.match(p.calls.notes[0], /Risk\/impact analysis did not run \(connection_failed\)/);
-  assert.match(p.calls.comments[0], /Impact area:\n- Affected screens\/flows: Login/); // falls back to the developer's impact
+  assert.match(p.calls.comments[0], /Impact area:\n- Login/); // falls back to the developer's impact
   const failed = p.store.agentRuns(j.id).filter((r) => r.status === 'failed').map((r) => r.agent).sort();
   assert.deepEqual(failed, ['investigator', 'risk', 'security']);
 });

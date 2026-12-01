@@ -42,3 +42,19 @@ test('stories use feature/ branches; push accepts only bugfix/ and feature/', as
   await ws.push('/x', 'feature/NGRES-1-x', { protectedBranches: ['release'] });
   await assert.rejects(ws.push('/x', 'hotfix/NGRES-1-x'), /refusing/);
 });
+
+test('Jira comments: lists and headings render as real Jira lists / bold, short risk block', async () => {
+  const { commentBlocks } = await import('../jira-integration/jiraClient.js');
+  const { jiraRiskLines } = await import('../agent-runner/report.js');
+  const b = commentBlocks('Impact area:\n- Jobs tab\n- Search\nPlease retest:\n1. Open Jobs\n2. Tap click');
+  assert.deepEqual(b.map((x) => x.type), ['paragraph', 'bulletList', 'paragraph', 'orderedList']);
+  assert.equal(b[0].content[0].marks[0].type, 'strong');
+  assert.equal(b[1].content.length, 2);
+  assert.equal(commentBlocks('Draft MR ready for review: https://g/x')[0].content[0].marks, undefined); // a URL line is not a heading
+  const long = 'x '.repeat(200);
+  const lines = jiraRiskLines({ risk: { status: 'ok', output: { riskLevel: 'LOW', justification: long, direct: Array.from({ length: 9 }, (_, i) => ({ area: `A${i}`, reason: long })), qaTestCases: [long] } } });
+  assert.equal(lines[0], 'Risk: LOW');
+  assert.equal(lines.filter((l) => l.startsWith('- ')).length, 9); // no cap
+  assert.ok(lines.every((l) => l.length <= 205));
+  assert.ok(!lines.join('\n').includes(long.trim().slice(0, 300)));
+});
