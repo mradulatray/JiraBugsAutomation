@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import path from 'node:path';
 import { mrIid } from './publisher.js';
 import { impactLines, readFixResult } from '../agent-runner/claudeAgent.js';
+import { configuredAnswers, deriveDateAnswers, deriveSecurityAnswers } from './securityAnswers.js';
 import { jiraRiskLines, readAnalysis } from '../agent-runner/report.js';
 import { TERMINAL_STATES } from '../queue/stateMachine.js';
 
@@ -189,7 +190,17 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
     }
   }
 
-  async function runPostMerge(job) {
+  // One post-merge run per job at a time: the watcher tick and the portal's "Retry failed steps" must never
+  // walk the Jira workflow in parallel (each would undo the other's progress). A second caller waits for the first.
+  const pmRuns = new Map();
+  function runPostMerge(job) {
+    if (pmRuns.has(job.id)) return pmRuns.get(job.id);
+    const p = runPostMergeNow(job).finally(() => pmRuns.delete(job.id));
+    pmRuns.set(job.id, p);
+    return p;
+  }
+
+  async function runPostMergeNow(job) {
     const s = readPM(job);
     s.steps ??= {};
     const todo = pendingSteps(s);
@@ -204,7 +215,20 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
           const w = await jira.setOptionIfEmpty(job.issue_key, wc.field, { value: wc.value, child: wc.child });
           if (w.set) prefix = `Work Category set to ${w.current}; `;
         }
-        const r = await jira.transitionTo(job.issue_key, pm.jiraTransition, { via: pm.jiraTransitionVia ?? [], resolution: pm.jiraResolution ?? '' });
+        const fill = wc?.field && wc?.value ? { [wc.field]: wc.child ? { value: wc.value, child: { value: wc.child } } : { value: wc.value } } : {};
+        s.transitionVisited ??= []; // kept across retries: a retry never walks back to a status it already left
+        const answers = [
+          ...deriveSecurityAnswers(readAnalysis(wsDir(job.issue_key))),
+          ...deriveDateAnswers({ startedAt: job.created_at, mergedAt: s.mergedAt }),
+          ...configuredAnswers(pm.jiraFieldDefaults),
+        ];
+        s.transitionAnswered ??= []; // every field filled across all steps/retries, reported once at the end
+        const r = await jira.transitionTo(job.issue_key, pm.jiraTransition, { via: pm.jiraTransitionVia ?? [], resolution: pm.jiraResolution ?? '', fill, answers, visited: s.transitionVisited, answered: s.transitionAnswered, ...(pm.jiraTransitionAvoid ? { avoid: pm.jiraTransitionAvoid } : {}) });
+        if (r.done && s.transitionAnswered.length) {
+          // the workflow asked for fields on the way: say what was filled and why
+          const text = ['Fields Jira required on the way (filled from the merged change):', ...s.transitionAnswered.map((a) => `- ${a.name} ${a.value} — ${a.reason}`), '', `${BOT_MARK} (automated)`].join('\n');
+          await jira.addComment(job.issue_key, text).catch((err) => logger.warn('watch.checklist_comment_failed', { jobId: job.id, err }));
+        }
         return prefix + (r.done ? `Jira status: ${[r.from, ...r.path].join(' → ')}` : `Jira status already ${r.to}`);
       });
     }
@@ -307,6 +331,7 @@ export function createMrWatcher({ config, gitlab, jira, jobStore, workspace, log
     if (job.state !== 'MERGED') throw new Error('Job is not merged');
     const s = readPM(job);
     for (const n of Object.keys(s.steps ?? {})) if (!s.steps[n].ok) s.steps[n].tries = 0;
+    s.transitionVisited = []; // a manual retry walks forward from wherever the ticket is now (answers already given are kept)
     savePM(job, s);
     await runPostMerge(jobStore.getJob(job.id));
   }

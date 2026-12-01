@@ -50,6 +50,9 @@ export function commentBlocks(chunk) {
   return blocks;
 }
 
+/** Side exits a post-merge transition never takes on its way to the target. */
+export const DEFAULT_AVOID = ['Blocked', 'On hold', 'Deferred', 'Reopened', 'Open'];
+
 export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalThis.fetch, timeoutMs = 15_000, maxBytes = 5 * 1024 * 1024 }) {
   if (!baseUrl) throw new Error('jira.baseUrl is not configured');
   if (!email) throw new Error('jira.email is not configured');
@@ -165,40 +168,127 @@ export function createJiraClient({ baseUrl, email, getToken, fetchImpl = globalT
   const lc = (s) => String(s ?? '').trim().toLowerCase();
 
   /**
-   * Moves the issue to status `target` (case-insensitive). If the direct transition is missing, or needs a
-   * Resolution that it does not offer (e.g. Open → Resolved has no "Fixed"), it first walks through the
-   * `via` statuses in order (e.g. "Start [In Dev]"). Sets `resolution` when a transition requires one.
-   * Returns { done, from, to, path } or throws listing what is available.
+   * Moves the issue to status `target` (case-insensitive) on ANY workflow (Bug, Story, Task…), walking forward one
+   * transition at a time, because the workflow map itself is admin-only. At each status it ranks the transitions Jira offers:
+   *   1. straight to `target`;  2. the `via` statuses, in order (e.g. "Start [In Dev]");
+   *   3. forward progress: an in-progress status before a to-do one.
+   * Never: a status already visited, a side exit in `avoid` (Blocked, On hold…), or another done status (Closed,
+   * Verified…). A transition whose required fields cannot be filled is skipped; `resolution` (e.g. "Fixed") fills a
+   * required Resolution, `fill` = { fieldId: value } fills others. A step Jira rejects (validator) -> next candidate.
+   * `answers` = [{ match: RegExp on the field name, value, reason }]: checklist questions some transition screens
+   * enforce with validators (not marked required, e.g. "Any new third party library/JS introduced?") - filled whenever
+   * a screen shows a matching field with that allowed value; the ones used are returned in `answered`.
+   * `visited` (array, updated in place): statuses already passed through - pass the same array on every retry so a
+   * retry can never walk back (e.g. Groomed -> Ready for Grooming) after a refused step.
+   * Returns { done, from, to, path } or throws listing the path so far and what was available.
    */
-  async function transitionTo(key, target, { via = [], resolution = '' } = {}) {
+  async function transitionTo(key, target, { via = [], resolution = '', avoid = DEFAULT_AVOID, fill = {}, answers = [], maxHops = 8, visited: seen = [], answered = [] } = {}) {
     if (!lc(target)) throw new Error('No target status given');
     const status = async () => (await getIssue(key, { fields: ['status'] }))?.fields?.status?.name;
     const first = await status();
     const path = [];
-    for (let hop = 0; hop < 5; hop++) {
-      const from = hop === 0 ? first : await status();
-      if (lc(from) === lc(target)) return { done: path.length > 0, from: first, to: from, path };
-      const list = await getTransitions(key);
-      const usable = (t) => {
-        const f = t.fields?.resolution;
-        if (!f?.required) return { ok: true, fields: undefined };
-        const v = (f.allowedValues ?? []).find((x) => lc(x.name) === lc(resolution));
-        return v ? { ok: true, fields: { resolution: { id: String(v.id) } } } : { ok: false };
-      };
-      const direct = list.find((t) => lc(t.to?.name) === lc(target)) ?? list.find((t) => lc(t.name) === lc(target));
-      let pick = direct && usable(direct).ok ? direct : null;
-      if (!pick) pick = via.map((v) => list.find((t) => lc(t.to?.name) === lc(v) && lc(v) !== lc(from))).find((t) => t && usable(t).ok) ?? null;
-      if (!pick) {
-        const why = direct ? `"${direct.to?.name}" needs a Resolution; "${resolution || '(none set)'}" is not offered (${(direct.fields?.resolution?.allowedValues ?? []).map((x) => x.name).join(', ')})` : 'no such transition';
-        throw new Error(`Cannot move ${key} from "${from}" to "${target}": ${why}. Available: ${list.map((t) => t.to?.name ?? t.name).join(', ') || 'none'}`);
+    const remember = (st) => {
+      if (st && !seen.some((x) => lc(x) === lc(st))) seen.push(st);
+    };
+    remember(first);
+    const visited = { has: (d) => seen.some((x) => lc(x) === d) };
+    const avoided = new Set(avoid.map(lc));
+    const viaOrder = via.map(lc);
+    let from = first;
+
+    /** Fields to send with the transition, or null when a required field cannot be filled. */
+    const fieldsFor = (t) => {
+      const out = {};
+      for (const [id, f] of Object.entries(t.fields ?? {})) {
+        if (!f?.required || f.hasDefaultValue) continue;
+        if (id === 'resolution') {
+          const want = [resolution, 'Fixed', 'Done'].filter(Boolean).map(lc);
+          const v = want.map((w) => (f.allowedValues ?? []).find((x) => lc(x.name) === w)).find(Boolean);
+          if (!v) return null;
+          out.resolution = { id: String(v.id) };
+        } else if (fill[id] !== undefined) {
+          out[id] = fill[id];
+        } else if (!answerValue(f)) return null;
       }
-      const body = { transition: { id: String(pick.id) } };
-      const fields = usable(pick).fields;
-      if (fields) body.fields = fields;
-      await request('POST', `/rest/api/3/issue/${key}/transitions`, { body });
-      path.push(pick.to?.name ?? pick.name);
+      for (const [id, f] of Object.entries(t.fields ?? {})) {
+        if (out[id] !== undefined) continue;
+        const a = answerValue(f);
+        if (a) out[id] = a.json;
+      }
+      return out;
+    };
+    /** Answer for a screen field (option / multi-option / text), only with a value Jira allows. */
+    const answerValue = (f) => {
+      const a = answers.find((x) => x.match.test(String(f?.name ?? '')));
+      if (!a) return null;
+      const allowed = (f.allowedValues ?? []).map((v) => v.value ?? v.name);
+      if (allowed.length && !allowed.some((v) => lc(v) === lc(a.value))) return null;
+      const v = allowed.find((x) => lc(x) === lc(a.value)) ?? a.value;
+      const type = f.schema?.type;
+      const json = type === 'option' ? { value: v } : type === 'array' && f.schema?.items === 'option' ? [{ value: v }] : v;
+      return { json, name: String(f.name).trim(), value: v, reason: a.reason };
+    };
+    const dest = (t) => t.to?.name ?? t.name;
+    const rank = (t) => {
+      const d = lc(dest(t));
+      if (d === lc(target)) return 0;
+      const v = viaOrder.indexOf(d);
+      if (v >= 0) return 1 + v / 100;
+      const cat = t.to?.statusCategory?.key;
+      return cat === 'indeterminate' ? 2 : cat === 'new' ? 3 : 2.5; // unknown category: between the two
+    };
+
+    for (let hop = 0; hop < maxHops; hop++) {
+      if (lc(from) === lc(target)) return { done: path.length > 0, from: first, to: from, path, answered };
+      const list = await getTransitions(key);
+      const skipped = [];
+      const candidates = list
+        .filter((t) => {
+          const d = lc(dest(t));
+          if (d === lc(target)) return true;
+          return !visited.has(d) && !avoided.has(d) && t.to?.statusCategory?.key !== 'done';
+        })
+        .map((t) => ({ t, fields: fieldsFor(t) }))
+        .filter((c) => {
+          if (c.fields) return true;
+          skipped.push(lc(dest(c.t)) === lc(target) && c.t.fields?.resolution?.required
+            ? `"${dest(c.t)}" needs a Resolution; "${resolution || '(none set)'}" is not offered (${(c.t.fields.resolution.allowedValues ?? []).map((x) => x.name).join(', ')})`
+            : `"${dest(c.t)}" needs fields this service can't fill`);
+          return false;
+        })
+        .sort((a, b) => rank(a.t) - rank(b.t));
+      let moved = false;
+      let refusedRank = Infinity;
+      for (const c of candidates) {
+        // after Jira refused a forward step, never fall back to a lower-ranked one (e.g. Groomed -> Ready for Grooming)
+        if (rank(c.t) > refusedRank) break;
+        const body = { transition: { id: String(c.t.id) } };
+        if (Object.keys(c.fields).length) body.fields = c.fields;
+        try {
+          await request('POST', `/rest/api/3/issue/${key}/transitions`, { body });
+        } catch (err) {
+          if (err?.status !== 400) throw err;
+          skipped.push(`"${dest(c.t)}" refused by Jira (${String(err.message).slice(0, 160)})`);
+          refusedRank = Math.min(refusedRank, rank(c.t));
+          continue;
+        }
+        path.push(dest(c.t));
+        for (const f of Object.values(c.t.fields ?? {})) {
+          const a = answerValue(f);
+          if (a && !answered.some((x) => x.name === a.name)) answered.push({ name: a.name, value: a.value, reason: a.reason });
+        }
+        moved = true;
+        break;
+      }
+      if (!moved) {
+        const why = skipped.length ? skipped.join('; ') : 'no forward transition';
+        throw new Error(`Cannot move ${key} from "${from}" to "${target}"${path.length ? ` (got as far as ${[first, ...path].join(' → ')})` : ''}: ${why}. Available: ${list.map(dest).join(', ') || 'none'}`);
+      }
+      from = await status();
+      remember(from);
     }
-    throw new Error(`Gave up moving ${key} to "${target}" after ${path.join(' → ')}`);
+    if (lc(from) === lc(target)) return { done: true, from: first, to: from, path, answered };
+    throw new Error(`Gave up moving ${key} to "${target}" after ${[first, ...path].join(' → ')}`);
   }
 
   /**

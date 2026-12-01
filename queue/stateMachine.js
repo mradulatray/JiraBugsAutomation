@@ -5,11 +5,13 @@ export const TRANSITIONS = Object.freeze({
   QUEUED: ['FETCHING', 'CANCELLED'],
   FETCHING: ['ANALYZING', 'NEEDS_INFO', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   // CHANGES_REQUESTED: a review-fix run (re-queue mode 'review') that produced no change / asked a question.
-  ANALYZING: ['IMPLEMENTING', 'NEEDS_INFO', 'CHANGES_REQUESTED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
+  // NEEDS_APPROVAL: the plan is risky (library / sensitive / large) - a human approves before code is written.
+  ANALYZING: ['IMPLEMENTING', 'NEEDS_INFO', 'NEEDS_APPROVAL', 'CHANGES_REQUESTED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   IMPLEMENTING: ['VALIDATING', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
-  VALIDATING: ['VALIDATED', 'REVIEWING', 'PUSHING', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
+  VALIDATING: ['VALIDATED', 'REVIEWING', 'PUSHING', 'NEEDS_APPROVAL', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   // Multi-agent analysis after a green build: reviewer ⇄ developer loop, then risk/impact, security, QA tests.
-  REVIEWING: ['VALIDATED', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
+  // NEEDS_APPROVAL: the finished change is risky - a human approves before anything is pushed.
+  REVIEWING: ['VALIDATED', 'NEEDS_APPROVAL', 'VALIDATION_FAILED', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
   // Compiled OK, committed locally, waiting for Phase 6 to push + open the Draft MR.
   VALIDATED: ['PUSHING', 'QUEUED', 'CANCELLED'],
   PUSHING: ['MR_DRAFT', 'FAILED', 'CANCELLED', 'INTERRUPTED'],
@@ -22,6 +24,8 @@ export const TRANSITIONS = Object.freeze({
   PIPELINE_RUNNING: ['STAGING_DEPLOYED', 'PIPELINE_FAILED'],
   PIPELINE_FAILED: ['STAGING_PENDING', 'CANCELLED'],
   NEEDS_INFO: ['QUEUED', 'CANCELLED'],
+  // Approve -> QUEUED (write the code / push the MR) or VALIDATED (no GitLab token); Reject -> QUEUED with instructions.
+  NEEDS_APPROVAL: ['QUEUED', 'VALIDATED', 'CANCELLED'],
   VALIDATION_FAILED: ['QUEUED', 'CANCELLED'],
   FAILED: ['QUEUED', 'CANCELLED'],
   INTERRUPTED: ['QUEUED', 'CANCELLED'],

@@ -28,8 +28,9 @@ import { developerPrompt, investigatorPrompt, reviewerPrompt, reviewFeedbackProm
 import { formatMemory, searchKnowledge } from './knowledge.js';
 import { createQaRunner, discoverTests, selectTests } from './qa.js';
 import { buildMrReport, jiraRiskLines, readAnalysis, REPORT_MARK } from './report.js';
+import { APPROVED_PLAN_NOTE, approvalPrompt, approvalSettings, CATEGORIES, changeReasons, clearApproval, diffLines, INSTRUCTIONS_NOTE, pendingReasons, planReasons, readApproval, writeApproval } from './approval.js';
 
-const DEFAULT_SENSITIVE = ['(?i)auth', '(?i)login', '(?i)session', '(?i)token', '(?i)keychain', '(?i)password', '(?i)payment', '(?i)deeplink', '(?i)universallink', '(?i)webview', '(?i)network', '(?i)api(client|manager|service)', 'Info\\.plist$'];
+export const DEFAULT_SENSITIVE = ['(?i)auth', '(?i)login', '(?i)session', '(?i)token', '(?i)keychain', '(?i)password', '(?i)payment', '(?i)deeplink', '(?i)universallink', '(?i)webview', '(?i)network', '(?i)api(client|manager|service)', 'Info\\.plist$'];
 const toRegex = (p) => (p.startsWith('(?i)') ? new RegExp(p.slice(4), 'i') : new RegExp(p));
 
 export const REQUEUE_MODES = ['rebuild', 'publish', 'review'];
@@ -153,9 +154,16 @@ export function createAgentRunner({
       }
       return validate(step(job, 'VALIDATING'), { key, branch: queued.branch, worktree: worktreeDir, workspaceDir, signal, sessionId: null });
     }
+    const lastNote = jobStore.jobEvents(queued.id).at(-1)?.note ?? '';
     let job = step(queued, 'FETCHING');
 
     const ticketFile = await writeTicket({ jira, config, issueKey: key });
+    // Approval state: kept after "Approve plan"; only the developer's instructions survive a "Reject"; anything else starts clean.
+    const resumeApproved = lastNote === APPROVED_PLAN_NOTE;
+    if (lastNote === INSTRUCTIONS_NOTE) writeApproval(workspaceDir, { approved: [], feedback: readApproval(workspaceDir).feedback ?? null, request: null });
+    else if (!resumeApproved) clearApproval(workspaceDir);
+    const approval = readApproval(workspaceDir);
+    const approvalText = approvalPrompt(approval);
     const ticketMarkdown = readFileSync(ticketFile, 'utf8');
     const issue = await jira.getIssue(key, { fields: ['summary'] });
     // Story -> feature/<KEY>-…, Bug -> bugfix/<KEY>-… (type read from the ticket written just above)
@@ -168,13 +176,23 @@ export function createAgentRunner({
     let inv = null;
     if (multiAgent) {
       memory = formatMemory(searchKnowledge(jobStore.listKnowledge(), { text: `${issue?.fields?.summary ?? ''}\n${ticketMarkdown}`, exclude: null }));
-      const r = await agents.invoke('investigator', { job, cwd: worktree, prompt: investigatorPrompt({ ticketMarkdown, memory, appSubdir }), workspaceDir, signal });
-      if (r.status === 'ok') {
-        inv = r.output;
-        if (inv.status === 'needs_info' && String(inv.question ?? '').trim()) return needsInfo(job, inv.question);
+      // after "Approve plan": build exactly the plan that was approved (no new investigation)
+      const approvedPlan = resumeApproved ? readEvidence(workspaceDir, 'investigator') : null;
+      if (approvedPlan) inv = approvedPlan;
+      else {
+        const prompt = investigatorPrompt({ ticketMarkdown, memory, appSubdir }) + (approvalText ? `\n\n${approvalText}` : '');
+        const r = await agents.invoke('investigator', { job, cwd: worktree, prompt, workspaceDir, signal });
+        if (r.status === 'ok') {
+          inv = r.output;
+          if (inv.status === 'needs_info' && String(inv.question ?? '').trim()) return needsInfo(job, inv.question);
+        }
       }
+      // Checkpoint 1: a risky plan waits for a human BEFORE any code is written.
+      const pend = pendingReasons(planReasons(inv, approvalSettings(config, DEFAULT_SENSITIVE)), approval);
+      if (pend.length) return requestApproval(job, workspaceDir, 'plan', pend, { summary: inv?.requirement ?? '', plan: inv?.plan ?? [], files: inv?.relevantFiles ?? [] });
     }
-    const res = await runClaude({ job, cwd: worktree, prompt: multiAgent ? developerPrompt({ ticketMarkdown, appSubdir, inv, memory }) : initialPrompt({ ticketMarkdown, appSubdir }), n: 1, workspaceDir, signal });
+    const devPrompt = (multiAgent ? developerPrompt({ ticketMarkdown, appSubdir, inv, memory }) : initialPrompt({ ticketMarkdown, appSubdir })) + (approvalText ? `\n\n${approvalText}` : '');
+    const res = await runClaude({ job, cwd: worktree, prompt: devPrompt, n: 1, workspaceDir, signal });
     if (!res.ok) return fail(job, `agent run failed: ${res.reason}`);
     if (res.status === 'needs_info') return needsInfo(job, res.question || 'Agent needs more information (no question given).');
 
@@ -261,6 +279,17 @@ export function createAgentRunner({
     notify(`${job.issue_key}: failed`, reason.slice(0, 120));
   }
 
+  /** Stops the job in NEEDS_APPROVAL; the portal shows the reasons with Approve / Reject. */
+  function requestApproval(job, workspaceDir, stage, reasons, details = {}) {
+    const st = readApproval(workspaceDir);
+    st.request = { stage, reasons, ...details, at: new Date().toISOString() };
+    writeApproval(workspaceDir, st);
+    const what = [...new Set(reasons.map((r) => CATEGORIES[r.category] ?? r.category))].join(', ');
+    const msg = `Approval needed ${stage === 'plan' ? 'before any code is written' : 'before the change is pushed'}: ${what}`;
+    step(job, 'NEEDS_APPROVAL', { patch: { error: msg.slice(0, 1000) }, note: msg.slice(0, 300) });
+    notify(`${job.issue_key}: needs your approval`, what.slice(0, 120));
+  }
+
   function needsInfo(job, question) {
     step(job, 'NEEDS_INFO', { patch: { error: question.slice(0, 1000) } });
     notify(`${job.issue_key}: needs info`, question.slice(0, 120));
@@ -270,6 +299,25 @@ export function createAgentRunner({
     if (multiAgent && ctx.workspaceDir && job.state === 'VALIDATING') {
       job = await analyze(job, { branch, worktree, ...ctx });
       if (!job) return; // analysis ended the job (e.g. build broke after review feedback)
+    }
+    // Checkpoint 2: a risky finished change waits for a human BEFORE anything is pushed.
+    if (ctx.workspaceDir) {
+      const s = approvalSettings(config, DEFAULT_SENSITIVE);
+      if (s.enabled) {
+        const tgt = job.target_branch || base;
+        const safe = async (fn, fallback) => {
+          try {
+            return fn ? await fn(worktree, tgt) : fallback;
+          } catch {
+            return fallback;
+          }
+        };
+        const [files, statText] = await Promise.all([safe(workspace.diffFiles, []), safe(workspace.diffStat, '')]);
+        const pend = pendingReasons(changeReasons({ files, lines: diffLines(statText), analysis: multiAgent ? readAnalysis(ctx.workspaceDir) : null }, s), readApproval(ctx.workspaceDir));
+        if (pend.length) {
+          return requestApproval(job, ctx.workspaceDir, 'change', pend, { summary: readFixResult(ctx.workspaceDir)?.summary ?? '', files, stat: String(statText).trim().split('\n').at(-1) ?? '' });
+        }
+      }
     }
     let stat = '';
     try {

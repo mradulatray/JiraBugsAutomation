@@ -40,6 +40,19 @@ MERGED      … + verified fix stored in memory; MR closed → rejected approach
 - Cost: roughly 4–7 Claude runs per bug instead of 1. Turn single agents off with `agents.<name>.enabled: false`,
   everything with `agents.enabled: false` (previous single-run behaviour).
 
+### Approval gate for risky changes (`approval` in config)
+
+A risky job stops in **NEEDS_APPROVAL** (portal: *Needs you* → Approve / Reject with instructions):
+
+| Checkpoint | When | Asks if |
+|---|---|---|
+| plan | after the Investigator, **before any code is written** | plan touches library code (`ThirdParty/`, `Frameworks/`, `LocalPods/`, `*.framework`…), security-sensitive code (login/auth/payment/keychain/network…), > `maxFiles` files, or the Investigator flags it (`approvalNeeded`: dependency, API contract, migration, removing a feature, shared core component) |
+| change | after build + analysis, **before anything is pushed** | the real diff touches library/sensitive code, > `maxFiles` files or > `maxLines` lines, risk in `onRisk` (HIGH/CRITICAL), Security verdict in `onSecurity` (fail/concerns) |
+
+Approve plan → Claude writes exactly the approved plan; approve change → push + Draft MR. Reject → fresh run with
+your instructions (given to Investigator and Developer). Categories you approved are not asked again in the same run.
+`Pods/` and `Podfile` stay hard-blocked (need `pod install`). Turn off with `approval.enabled: false`.
+
 ### After the Draft MR (`gitlab-integration/mrWatcher.js`, every `gitlab.watch.intervalSec` = 180 s)
 
 ```

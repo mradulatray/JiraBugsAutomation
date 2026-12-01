@@ -98,7 +98,7 @@ test('report: 16 sections, honest about what did not run, security-required flag
 
 // ---------------------------------------------------------------------------------------------------
 // End-to-end orchestrator run with fake Claude (by agent), fake xcodebuild, fake GitLab and Jira.
-function pipeline({ agentScript, testResults, files = ['App/Sources/NGJobDetailViewController.swift'], agentsConfig = {} }) {
+function pipeline({ agentScript, testResults, files = ['App/Sources/NGJobDetailViewController.swift'], agentsConfig = {}, approval }) {
   const home = tempDir();
   const ws = path.join(home, 'ws', 'NGBUGS-7');
   const worktree = path.join(ws, 'repo');
@@ -113,6 +113,7 @@ function pipeline({ agentScript, testResults, files = ['App/Sources/NGJobDetailV
     agents: { enabled: true, investigator: { retries: 0 }, reviewer: { retries: 0, maxRounds: 2 }, risk: { retries: 0 }, security: { retries: 0 }, ...agentsConfig },
     qa: { enabled: true, scheme: 'S', target: 'NaukriGulfITTests', destination: 'd', testDirs: ['NaukriGulfITTests'], maxFixAttempts: 1 },
     validate: { enabled: true, timeoutMin: 1, command: ['xcodebuild', 'build'] },
+    ...(approval ? { approval } : {}),
   };
   const store = openJobStore(':memory:');
   const job = store.enqueue({ issueKey: 'NGBUGS-7', source: 'poll', dedupeKey: 'k' }).job;
@@ -234,6 +235,7 @@ test('orchestrator: investigator → developer → reviewer loop → risk ∥ se
 
 test('orchestrator: optional agents fail independently, security-sensitive change is flagged (never silently skipped)', async () => {
   const p = pipeline({
+    approval: { enabled: false }, // this test is about agent failures; the approval gate has its own tests
     files: ['App/Login/NGLoginViewController.swift'],
     agentScript: {
       investigator: ['garbage'],
@@ -313,4 +315,81 @@ test('watcher memory: merged fix stored as verified knowledge, closed MR as reje
   assert.deepEqual(fix.files, ['App/A.swift']);
   assert.equal(w.readPostMerge(store.getJob(a.job.id)).steps.memory.msg, 'Fix stored in memory');
   void current;
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Approval gate: risky plans / changes wait for a human.
+const { APPROVED_PLAN_NOTE, INSTRUCTIONS_NOTE, approveRequest, rejectRequest, readApproval, planReasons, changeReasons, approvalSettings, diffLines } = await import('../agent-runner/approval.js');
+const okAgents = (inv) => ({
+  investigator: [inv],
+  developer: [{ status: 'fixed', summary: 'Fix it', details: 'd', impact: { areas: ['Jobs'], retest: ['Jobs'], risk: 'low' } }, { status: 'fixed', summary: 'Fix it again', details: 'd' }],
+  reviewer: [{ verdict: 'approve', summary: 'ok', findings: [] }, { verdict: 'approve', summary: 'ok', findings: [] }],
+  risk: [{ riskLevel: 'LOW', justification: 'small', direct: [], indirect: [], qaTestCases: [] }, { riskLevel: 'LOW', justification: 'small', direct: [], indirect: [], qaTestCases: [] }],
+  security: [{ verdict: 'pass', sensitive: false, summary: 'ok', findings: [] }, { verdict: 'pass', sensitive: false, summary: 'ok', findings: [] }],
+});
+
+test('approval rules: library / sensitive / size / risk / security / investigator flag', () => {
+  const s = approvalSettings({}, ['(?i)login']);
+  const cats = (rs) => rs.map((r) => r.category);
+  assert.deepEqual(cats(planReasons({ relevantFiles: ['App/ThirdParty/Alamofire/Session.swift', 'App/Login/NGLogin.swift'] }, s)), ['library', 'sensitive']);
+  assert.deepEqual(cats(planReasons({ relevantFiles: ['App/Frameworks/AppsFlyerLib.xcframework/Info.plist'] }, s)), ['library']);
+  assert.deepEqual(cats(planReasons({ relevantFiles: Array.from({ length: 11 }, (_, i) => `App/F${i}.swift`) }, s)), ['size']);
+  assert.deepEqual(cats(planReasons({ relevantFiles: ['App/A.swift'], approvalNeeded: true, approvalReason: 'changes the API contract' }, s)), ['agent']);
+  assert.deepEqual(planReasons({ relevantFiles: ['App/Jobs/NGJobs.swift'] }, s), []);
+  assert.deepEqual(cats(changeReasons({ files: ['App/A.swift'], lines: 600, analysis: { risk: { output: { riskLevel: 'HIGH', justification: 'core' } }, security: { output: { verdict: 'concerns', summary: 'token in log' } } } }, s)), ['size', 'risk', 'security']);
+  assert.deepEqual(changeReasons({ files: ['App/A.swift'], lines: 20, analysis: { risk: { output: { riskLevel: 'MEDIUM' } }, security: { output: { verdict: 'pass' } } } }, s), []);
+  assert.deepEqual(planReasons({ relevantFiles: ['App/ThirdParty/x.swift'] }, approvalSettings({ approval: { enabled: false } })), []);
+  assert.equal(diffLines(' 3 files changed, 40 insertions(+), 2 deletions(-)'), 42);
+});
+
+test('approval checkpoint 1: a plan touching library code stops BEFORE any code is written; Approve builds that plan', async () => {
+  const p = pipeline({ agentScript: okAgents({ status: 'ready', rootCause: 'bug inside the vendored lib', plan: ['Patch Session.swift'], relevantFiles: ['App/ThirdParty/Alamofire/Session.swift'] }) });
+  await p.runner.tick();
+  let j = p.store.getJob(p.job.id);
+  assert.equal(j.state, 'NEEDS_APPROVAL');
+  assert.match(j.error, /before any code is written: Third-party \/ library code/);
+  assert.deepEqual(p.calls.agents, ['investigator']); // the Developer never ran
+  assert.equal(p.calls.commits.length, 0);
+  assert.equal(readApproval(p.ws).request.stage, 'plan');
+
+  assert.equal(approveRequest(p.ws), 'plan');
+  p.store.transition(j.id, 'QUEUED', { note: APPROVED_PLAN_NOTE });
+  await p.runner.tick();
+  j = p.store.getJob(p.job.id);
+  assert.equal(j.state, 'MR_DRAFT', j.error);
+  assert.equal(p.calls.agents.filter((a) => a === 'investigator').length, 1); // approved plan reused, not re-investigated
+  assert.match(p.calls.prompts.developer[0], /Approved by the developer[\s\S]*Third-party \/ library code/);
+});
+
+test('approval checkpoint 2: a sensitive finished change is NOT pushed until approved; Approve publishes it', async () => {
+  const p = pipeline({ files: ['App/Login/NGLoginViewController.swift'], agentScript: okAgents({ status: 'ready', rootCause: 'label', plan: ['Fix label'], relevantFiles: ['App/Sources/NGJobDetailViewController.swift'] }) });
+  await p.runner.tick();
+  let j = p.store.getJob(p.job.id);
+  assert.equal(j.state, 'NEEDS_APPROVAL');
+  assert.match(j.error, /before the change is pushed: Security-sensitive area/);
+  assert.equal(p.calls.mr.length, 0); // nothing pushed / no MR
+  assert.equal(p.calls.commits.length > 0, true); // the change exists locally
+
+  assert.equal(approveRequest(p.ws), 'change');
+  p.store.transition(j.id, 'QUEUED', { note: 'publish' });
+  await p.runner.tick();
+  j = p.store.getJob(p.job.id);
+  assert.equal(j.state, 'MR_DRAFT', j.error);
+  assert.equal(p.calls.mr.length, 1);
+});
+
+test('approval: Reject with instructions starts over and gives the instructions to the agents', async () => {
+  const inv = { status: 'ready', rootCause: 'x', plan: ['Patch the lib'], relevantFiles: ['App/ThirdParty/Lib/A.swift'] };
+  const p = pipeline({ agentScript: { ...okAgents(inv), investigator: [inv, { status: 'ready', rootCause: 'x', plan: ['Wrap it in our code'], relevantFiles: ['App/Sources/NGJobDetailViewController.swift'] }] } });
+  await p.runner.tick();
+  assert.equal(p.store.getJob(p.job.id).state, 'NEEDS_APPROVAL');
+  rejectRequest(p.ws, 'Do not touch the library; add a wrapper in our own code instead.');
+  p.store.transition(p.job.id, 'QUEUED', { note: INSTRUCTIONS_NOTE });
+  await p.runner.tick();
+  const j = p.store.getJob(p.job.id);
+  assert.equal(j.state, 'MR_DRAFT', j.error);
+  assert.match(p.calls.prompts.investigator[1], /Instructions from the developer[\s\S]*wrapper in our own code/);
+  assert.match(p.calls.prompts.developer[0], /wrapper in our own code/);
+  assert.deepEqual(readApproval(p.ws).approved, []);
+  assert.throws(() => rejectRequest(p.ws, ''), /3-4000/);
 });

@@ -8,7 +8,7 @@ import { openJobStore } from '../queue/jobStore.js';
 import { nullLogger } from '../lib/logger.js';
 import { tempDir, testConfig } from './helpers.js';
 
-let server, base, port, store, comments, jobId;
+let server, base, port, store, comments, jobId, wsRoot;
 
 function raw(method, p, { headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -29,6 +29,7 @@ before(async () => {
   store = openJobStore(path.join(dir, 'state.db'));
   comments = [];
   const config = { ...testConfig(), paths: { workspaces: path.join(dir, 'ws') }, gitlab: { defaultTargetBranch: 'release' } };
+  wsRoot = path.join(dir, 'ws');
   const jira = { browseUrl: (k) => `https://x/browse/${k}`, addComment: async (key, text) => comments.push({ key, text }) };
   const app = createApp({
     config, logger: nullLogger, secrets: { get: async () => 's' }, jobStore: store, killSwitch: { isActive: () => false },
@@ -80,4 +81,33 @@ test('answer posts a Jira comment and re-queues; invalid input rejected', async 
   assert.equal((await post(`/api/jobs/${jobId}/cancel`)).status, 200);
   assert.equal(store.getJob(jobId).state, 'CANCELLED');
   assert.equal((await post('/api/jobs/999/retry')).status, 404);
+});
+
+test('approval gate: card shows the reasons; Approve re-queues (plan), Reject needs instructions', async () => {
+  const { writeApproval, readApproval, APPROVED_PLAN_NOTE, INSTRUCTIONS_NOTE } = await import('../agent-runner/approval.js');
+  const { mkdirSync } = await import('node:fs');
+  const mk = (key) => {
+    const id = store.enqueue({ issueKey: key, source: 'poll', dedupeKey: `${key}:created` }).job.id;
+    for (const s of ['FETCHING', 'ANALYZING', 'NEEDS_APPROVAL']) store.transition(id, s);
+    mkdirSync(path.join(wsRoot, key), { recursive: true });
+    writeApproval(path.join(wsRoot, key), { approved: [], request: { stage: 'plan', reasons: [{ category: 'library', text: 'changes library code: App/ThirdParty/x.swift' }], plan: ['Patch x'], files: ['App/ThirdParty/x.swift'] } });
+    return id;
+  };
+  const a = mk('NGBUGS-21');
+  const card = (await (await fetch(`${base}/api/jobs`)).json()).find((j) => j.id === a);
+  assert.equal(card.canApprove, true);
+  assert.equal(card.canAnswer, false);
+  assert.equal(card.approval.reasons[0].category, 'Third-party / library code');
+  assert.equal((await post(`/api/jobs/${a}/approve`)).status, 200);
+  assert.equal(store.getJob(a).state, 'QUEUED');
+  assert.equal(store.jobEvents(a).at(-1).note, APPROVED_PLAN_NOTE);
+  assert.deepEqual(readApproval(path.join(wsRoot, 'NGBUGS-21')).approved, ['library']);
+  assert.equal((await post(`/api/jobs/${a}/approve`)).status, 400); // no longer waiting
+
+  const b = mk('NGBUGS-22');
+  assert.equal((await post(`/api/jobs/${b}/reject`, { text: '' })).status, 400);
+  assert.equal(store.getJob(b).state, 'NEEDS_APPROVAL');
+  assert.equal((await post(`/api/jobs/${b}/reject`, { text: 'Use a wrapper instead' })).status, 200);
+  assert.equal(store.jobEvents(b).at(-1).note, INSTRUCTIONS_NOTE);
+  assert.equal(readApproval(path.join(wsRoot, 'NGBUGS-22')).feedback, 'Use a wrapper instead');
 });

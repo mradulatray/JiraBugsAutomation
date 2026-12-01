@@ -13,12 +13,13 @@ import { TRANSIENT_STATES } from '../queue/stateMachine.js';
 import { CLEANABLE_STATES, WATCHED_STATES } from '../gitlab-integration/mrWatcher.js';
 import { readAnalysis } from '../agent-runner/report.js';
 import { mountTicketRoutes } from '../ticket-creator/routes.js';
+import { APPROVED_PLAN_NOTE, approveRequest, CATEGORIES, INSTRUCTIONS_NOTE, readApproval, rejectRequest } from '../agent-runner/approval.js';
 
 const execFileAsync = promisify(execFile);
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dashboard', 'index.html');
-const RETRYABLE = ['NEEDS_INFO', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'VALIDATED'];
-const CANCELLABLE = ['QUEUED', 'NEEDS_INFO', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'VALIDATED', 'MR_DRAFT', 'CHANGES_REQUESTED'];
+const RETRYABLE = ['NEEDS_INFO', 'NEEDS_APPROVAL', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'VALIDATED'];
+const CANCELLABLE = ['QUEUED', 'NEEDS_INFO', 'NEEDS_APPROVAL', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'VALIDATED', 'MR_DRAFT', 'CHANGES_REQUESTED'];
 // rebuild/publish reuse the existing fix (no Claude run); need a branch with commits in the worktree
 const REBUILDABLE = ['VALIDATION_FAILED', 'FAILED', 'INTERRUPTED', 'VALIDATED', 'MR_DRAFT'];
 const PUBLISHABLE = ['VALIDATED', 'FAILED', 'MR_DRAFT'];
@@ -110,7 +111,7 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
       jiraUrl: jira?.browseUrl(job.issue_key) ?? null,
       canRetry: RETRYABLE.includes(job.state),
       canCancel: CANCELLABLE.includes(job.state),
-      canAnswer: RETRYABLE.includes(job.state) && Boolean(jira),
+      canAnswer: RETRYABLE.includes(job.state) && job.state !== 'NEEDS_APPROVAL' && Boolean(jira),
     };
     const hasFix = Boolean(job.branch) && existsSync(path.join(wsDir(job.issue_key), 'repo'));
     v.canRebuild = hasFix && REBUILDABLE.includes(job.state);
@@ -132,6 +133,18 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
     }
     v.canCleanup = Boolean(watcher) && CLEANABLE_STATES.includes(job.state) && existsSync(path.join(wsDir(job.issue_key), 'repo'));
     v.analysis = analysisView(job);
+    if (job.state === 'NEEDS_APPROVAL') {
+      const req = readApproval(wsDir(job.issue_key)).request;
+      v.approval = req ? {
+        stage: req.stage,
+        reasons: req.reasons.map((r) => ({ category: CATEGORIES[r.category] ?? r.category, text: r.text })),
+        summary: String(req.summary ?? '').slice(0, 600),
+        plan: (req.plan ?? []).slice(0, 12).map((x) => String(x).slice(0, 300)),
+        files: (req.files ?? []).slice(0, 25),
+        stat: req.stat ?? null,
+      } : null;
+      v.canApprove = Boolean(req);
+    }
     if (full) {
       v.agentRuns = jobStore.agentRuns ? jobStore.agentRuns(job.id) : [];
       v.events = jobStore.jobEvents(job.id);
@@ -194,6 +207,25 @@ export function mountDashboard(app, { config, jobStore, jira, killSwitch, runner
       res.json(view(j));
     }));
   }
+
+  // Approval gate (agent-runner/approval.js). Approve plan -> write the code; approve change -> push + Draft MR.
+  r.post('/api/jobs/:id/approve', withJob((job, req, res) => {
+    if (job.state !== 'NEEDS_APPROVAL') throw new Error(`Job is not waiting for approval (${job.state})`);
+    const stage = approveRequest(wsDir(job.issue_key));
+    let j;
+    if (stage === 'plan') j = jobStore.transition(job.id, 'QUEUED', { note: APPROVED_PLAN_NOTE, patch: { error: null } });
+    else if (mrEnabled) j = jobStore.transition(job.id, 'QUEUED', { note: 'publish', patch: { error: null } });
+    else j = jobStore.transition(job.id, 'VALIDATED', { note: 'approved (no GitLab token: not pushed)', patch: { error: null } });
+    logger.info('portal.approve', { jobId: job.id, issueKey: job.issue_key, stage });
+    res.json({ ...view(j), message: stage === 'plan' ? 'Approved: Claude will now write the code.' : mrEnabled ? 'Approved: pushing and opening the Draft MR.' : 'Approved.' });
+  }));
+  r.post('/api/jobs/:id/reject', withJob((job, req, res) => {
+    if (job.state !== 'NEEDS_APPROVAL') throw new Error(`Job is not waiting for approval (${job.state})`);
+    rejectRequest(wsDir(job.issue_key), req.body?.text);
+    const j = jobStore.transition(job.id, 'QUEUED', { note: INSTRUCTIONS_NOTE, patch: { error: null } });
+    logger.info('portal.reject', { jobId: job.id, issueKey: job.issue_key });
+    res.json({ ...view(j), message: 'Rejected: Claude starts over with your instructions.' });
+  }));
 
   r.post('/api/jobs/:id/cancel', withJob((job, req, res) => {
     const j = jobStore.transition(job.id, 'CANCELLED', { note: 'cancelled via portal' });

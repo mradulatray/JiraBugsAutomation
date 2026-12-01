@@ -58,7 +58,7 @@ function setup({ mr = { state: 'opened' }, discussions = [], tags = [], postMerg
   };
   const workspace = { cleanup: async (a) => (calls.cleanups.push(a), { removedWorktree: true, deletedBranch: true }) };
   const watcher = createMrWatcher({ config, gitlab, jira, jobStore: store, workspace, logger: nullLogger, notify: (t) => calls.notes.push(t), setTimer: () => null, clearTimer: () => {} });
-  return { store, watcher, calls, state, config };
+  return { store, watcher, calls, state, config, jira };
 }
 
 test('pure helpers: mrIid, openThreads, nextBetaTag, reviewMarkdown', () => {
@@ -155,7 +155,10 @@ test('watcher: merged → Jira comment, Jira status, cleanup (no beta unless aut
   assert.match(h.calls.comments[0].text, /merge_requests\/80/);
   assert.match(h.calls.comments[0].text, /Change: Guard nil profile/);
   assert.doesNotMatch(h.calls.comments[0].text, /merge commit|Branch:/); // kept minimal
-  assert.deepEqual(h.calls.transitions, [{ key: 'NGBUGS-7', to: 'Resolved', via: ['Start [In Dev]'], resolution: 'Fixed' }]);
+  const { answers, ...tr } = h.calls.transitions[0];
+  assert.equal(h.calls.transitions.length, 1);
+  assert.deepEqual(tr, { key: 'NGBUGS-7', to: 'Resolved', via: ['Start [In Dev]'], resolution: 'Fixed', fill: {}, visited: [], answered: [] });
+  assert.equal(answers.length, 5); // security checklist + Dev Date / Dev End Date (+ configured defaults, none here)
   assert.equal(h.calls.cleanups.length, 1);
   assert.equal(h.calls.cleanups[0].branch, BRANCH);
   assert.equal(h.calls.tags.length, 0);
@@ -369,12 +372,69 @@ test('jira.transitionTo: Open → Resolve lacks "Fixed", so it goes via Start [I
   };
   const jira = createJiraClient({ baseUrl: 'https://x.atlassian.net', email: 'a@b', getToken: async () => 't', fetchImpl });
   const r = await jira.transitionTo('NGBUGS-1', 'Resolved', { via: ['Start [In Dev]'], resolution: 'Fixed' });
-  assert.deepEqual(r, { done: true, from: 'Open', to: 'Resolved', path: ['Start [In Dev]', 'Resolved'] });
+  assert.deepEqual(r, { done: true, from: 'Open', to: 'Resolved', path: ['Start [In Dev]', 'Resolved'], answered: [] });
   assert.deepEqual(posts, [{ transition: { id: '11' } }, { transition: { id: '221' }, fields: { resolution: { id: '1' } } }]);
   assert.equal((await jira.transitionTo('NGBUGS-1', 'Resolved')).done, false); // already there
 
+  status = 'Start [In Dev]';
+  assert.equal((await jira.transitionTo('NGBUGS-1', 'Resolved', { resolution: 'Wontfix-only' })).to, 'Resolved'); // falls back to Fixed
+  assert.deepEqual(posts.at(-1).fields, { resolution: { id: '1' } });
+  status = 'Open'; // only "Won't Fix" offered here, and the side route is avoided
+  await assert.rejects(jira.transitionTo('NGBUGS-1', 'Resolved', { avoid: ['Start [In Dev]'] }), /needs a Resolution; "\(none set\)" is not offered \(Won't Fix\)/);
+});
+
+test('jira.transitionTo: finds its own way through a Story workflow (no via), skipping side exits and dead fields', async () => {
+  const { createJiraClient } = await import('../jira-integration/jiraClient.js');
+  const cat = (key) => ({ statusCategory: { key } });
+  const T = (id, name, c, fields) => ({ id, name, to: { name, ...cat(c) }, ...(fields ? { fields } : {}) });
+  // real NGRES Story shape: Open -> {Blocked, On hold, Ready for Grooming} -> Groomed -> Start [In Dev] -> Resolved
+  const graph = {
+    Open: [T('1', 'Blocked', 'indeterminate'), T('2', 'On hold', 'indeterminate'), T('3', 'Ready for Grooming', 'new')],
+    'Ready for Grooming': [T('2', 'On hold', 'indeterminate'), T('4', 'Groomed', 'new'), T('9', 'Closed', 'done'), T('3x', 'Open', 'new')],
+    Groomed: [T('8', 'Story points', 'indeterminate', { customfield_1: { required: true } }), T('5', 'Start [In Dev]', 'indeterminate')],
+    'Start [In Dev]': [T('6', 'Resolved', 'done', { resolution: { required: true, allowedValues: [{ id: '1', name: 'Fixed' }] }, customfield_14434: { required: true } })],
+  };
+  let status = 'Open';
+  const posts = [];
+  const res = (obj, code = 200) => new Response(obj === null ? null : JSON.stringify(obj), { status: code });
+  const fetchImpl = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/transitions') && init.method === 'GET') return res({ transitions: graph[status] ?? [] });
+    if (u.pathname.endsWith('/transitions')) {
+      const b = JSON.parse(init.body);
+      posts.push(b);
+      status = graph[status].find((t) => t.id === b.transition.id).to.name;
+      return res(null, 204);
+    }
+    return res({ fields: { status: { name: status } } });
+  };
+  const jira = createJiraClient({ baseUrl: 'https://x.atlassian.net', email: 'a@b', getToken: async () => 't', fetchImpl });
+  const wc = { value: 'Product', child: { value: 'Tech' } };
+  const r = await jira.transitionTo('NGRES-1', 'Resolved', { via: ['Start [In Dev]'], resolution: 'Fixed', fill: { customfield_14434: wc } });
+  assert.deepEqual(r.path, ['Ready for Grooming', 'Groomed', 'Start [In Dev]', 'Resolved']);
+  assert.deepEqual(posts.at(-1), { transition: { id: '6' }, fields: { resolution: { id: '1' }, customfield_14434: wc } });
+
+  // a refused step + retry with the same visited list never walks back (Groomed -> Ready for Grooming)
   status = 'Open';
-  await assert.rejects(jira.transitionTo('NGBUGS-1', 'Resolved', { resolution: 'Fixed' }), /needs a Resolution; "Fixed" is not offered/);
+  const seen = [];
+  const refuse = graph.Groomed;
+  graph.Groomed = [T('5', 'Start [In Dev]', 'indeterminate'), T('3', 'Ready for Grooming', 'new')];
+  const realFetch = fetchImpl;
+  const jira2 = createJiraClient({ baseUrl: 'https://x.atlassian.net', email: 'a@b', getToken: async () => 't', fetchImpl: async (url, init) => {
+    if (init.method === 'POST' && JSON.parse(init.body).transition.id === '5') return new Response(JSON.stringify({ errorMessages: ['Action 241 is invalid'] }), { status: 400 });
+    return realFetch(url, init);
+  } });
+  await assert.rejects(jira2.transitionTo('NGRES-1', 'Resolved', { visited: seen }), /"Start \[In Dev\]" refused by Jira/);
+  assert.equal(status, 'Groomed');
+  await assert.rejects(jira2.transitionTo('NGRES-1', 'Resolved', { visited: seen }), /refused/);
+  assert.equal(status, 'Groomed'); // did not go back to Ready for Grooming
+  assert.deepEqual(seen, ['Open', 'Ready for Grooming', 'Groomed']);
+  graph.Groomed = refuse;
+
+  // dead end: explains how far it got
+  status = 'Open';
+  delete graph.Groomed;
+  await assert.rejects(jira.transitionTo('NGRES-1', 'Resolved'), /got as far as Open → Ready for Grooming → Groomed\): no forward transition/);
 });
 
 test('publisher: a job keeps its own target branch when gitlab.defaultTargetBranch changes', async () => {
@@ -510,4 +570,84 @@ test('Work Category: filled with the default only when empty, before the status 
   await w.tick();
   assert.deepEqual(order, [['set', 'customfield_14434', { value: 'Product', child: 'Tech' }], ['move']]);
   assert.equal(w.readPostMerge(h.store.getJob(job.id)).steps.transition.msg, 'Work Category set to Product / Tech; Jira status: Open → Start [In Dev] → Resolved');
+});
+
+test('post-merge: a portal retry and a watcher tick never walk the Jira workflow at the same time', async () => {
+  const h = setup({ mr: { state: 'merged', merge_commit_sha: 'abcdef1234567' }, postMerge: { cleanup: false } });
+  let active = 0;
+  let maxActive = 0;
+  let calls = 0;
+  h.jira.transitionTo = async () => {
+    calls++;
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((r) => setTimeout(r, 30));
+    active--;
+    throw new Error('refused');
+  };
+  const job = toMrDraft(h.store);
+  await h.watcher.tick(); // merged -> first post-merge run
+  const merged = h.store.getJob(job.id);
+  await Promise.all([h.watcher.retryPostMerge(merged), h.watcher.retryPostMerge(merged), h.watcher.tick()]);
+  assert.equal(maxActive, 1);
+  assert.ok(calls >= 2);
+});
+
+test('security checklist: answers derived from the change, filled on the Start [In Dev] screen, reasons returned', async () => {
+  const { deriveSecurityAnswers } = await import('../gitlab-integration/securityAnswers.js');
+  const pick = (a, re) => a.find((x) => x.match.test(re));
+  const plain = deriveSecurityAnswers({ files: ['App/Jobs/NGParentJobsTabController.swift'], security: { status: 'ok', output: { verdict: 'pass', sensitive: false } } });
+  assert.equal(pick(plain, 'Any new third party library/JS introduced?').value, 'No');
+  assert.equal(pick(plain, 'Any new user-controlled data shown on website?').value, 'No');
+  assert.equal(pick(plain, 'New SQL/System command/JS/XML/JSON/New Parameter introduced?').value, 'No');
+  const risky = deriveSecurityAnswers({ files: ['Podfile', 'App/Net/NGJobsAPIService.swift'], security: { status: 'ok', output: { verdict: 'concerns', sensitive: true } } });
+  assert.equal(pick(risky, 'Any new third party library/JS introduced?').value, 'Yes');
+  assert.match(pick(risky, 'Any new third party library/JS introduced?').reason, /Podfile/);
+  assert.equal(pick(risky, 'New SQL/System command/JS/XML/JSON/New Parameter introduced?').value, 'Yes');
+
+  // walker sends the answers with the transition whose screen asks them
+  const { createJiraClient } = await import('../jira-integration/jiraClient.js');
+  const radio = (id, name) => [id, { required: false, name, schema: { type: 'option' }, allowedValues: [{ value: 'Yes' }, { value: 'No' }] }];
+  const graph = {
+    Groomed: [{ id: '241', name: 'Start [In Dev]', to: { name: 'Start [In Dev]', statusCategory: { key: 'indeterminate' } }, fields: Object.fromEntries([radio('customfield_14345', 'Any new third party library/JS introduced?'), radio('customfield_14344', 'Any new user-controlled data shown on website?'), radio('customfield_14343', 'New SQL/System command/JS/XML/JSON/New Parameter introduced?')]) }],
+    'Start [In Dev]': [{ id: '121', name: 'Resolved', to: { name: 'Resolved', statusCategory: { key: 'done' } }, fields: { resolution: { required: true, allowedValues: [{ id: '1', name: 'Fixed' }] } } }],
+  };
+  let status = 'Groomed';
+  const posts = [];
+  const res = (obj, code = 200) => new Response(obj === null ? null : JSON.stringify(obj), { status: code });
+  const fetchImpl = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/transitions') && init.method === 'GET') return res({ transitions: graph[status] ?? [] });
+    if (u.pathname.endsWith('/transitions')) {
+      const b = JSON.parse(init.body);
+      if (b.transition.id === '241' && !b.fields?.customfield_14345) return res({ errorMessages: ['Field Any new third party library/JS introduced? is required'] }, 400);
+      posts.push(b);
+      status = graph[status].find((t) => t.id === b.transition.id).to.name;
+      return res(null, 204);
+    }
+    return res({ fields: { status: { name: status } } });
+  };
+  const jira = createJiraClient({ baseUrl: 'https://x.atlassian.net', email: 'a@b', getToken: async () => 't', fetchImpl });
+  const r = await jira.transitionTo('NGRES-1', 'Resolved', { resolution: 'Fixed', answers: plain });
+  assert.equal(r.to, 'Resolved');
+  assert.deepEqual(posts[0].fields, { customfield_14345: { value: 'No' }, customfield_14344: { value: 'No' }, customfield_14343: { value: 'No' } });
+  assert.deepEqual(r.answered.map((a) => `${a.name} ${a.value}`), ['Any new third party library/JS introduced? No', 'Any new user-controlled data shown on website? No', 'New SQL/System command/JS/XML/JSON/New Parameter introduced? No']);
+});
+
+test('date answers: Dev Date = work started, Dev End Date = merge day; matched by field name only', async () => {
+  const { deriveDateAnswers } = await import('../gitlab-integration/securityAnswers.js');
+  const [start, end] = deriveDateAnswers({ startedAt: '2026-11-30T10:00:00Z', mergedAt: '2026-12-01T10:00:00Z' });
+  assert.ok(start.match.test('Dev Date') && !start.match.test('Dev End Date') && !start.match.test('Testing Date'));
+  assert.ok(end.match.test('Dev End Date') && !end.match.test('Committed Dev End Date'));
+  assert.match(start.value, /^2026-11-(30|29)$|^2026-12-01$/);
+  assert.match(end.value, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('configured field defaults: exact field name match (VR Request = NA)', async () => {
+  const { configuredAnswers } = await import('../gitlab-integration/securityAnswers.js');
+  const [vr] = configuredAnswers({ 'VR Request': 'NA', Empty: '' });
+  assert.ok(vr.match.test('VR Request') && vr.match.test(' vr request.') && !vr.match.test('VR Request ID'));
+  assert.equal(vr.value, 'NA');
+  assert.equal(configuredAnswers({ 'a.b (c)': 'x' })[0].match.test('a.b (c)'), true); // regex-special names are escaped
+  assert.equal(configuredAnswers({ 'a.b (c)': 'x' })[0].match.test('aXb (c)'), false);
 });

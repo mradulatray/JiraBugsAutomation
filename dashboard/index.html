@@ -146,14 +146,14 @@ const LABEL = {
   ANALYZING: ['Claude is working on the fix', 's-run'], IMPLEMENTING: ['Saving the fix', 's-run'],
   VALIDATING: ['Building in Xcode', 's-run'], VALIDATED: ['Fix ready (compiled)', 's-ok'],
   PUSHING: ['Pushing to GitLab', 's-run'], MR_DRAFT: ['Draft MR open', 's-ok'],
-  NEEDS_INFO: ['Needs your input', 's-warn'], VALIDATION_FAILED: ['Build failed', 's-bad'],
+  NEEDS_INFO: ['Needs your input', 's-warn'], NEEDS_APPROVAL: ['Waiting for your approval', 's-warn'], VALIDATION_FAILED: ['Build failed', 's-bad'],
   FAILED: ['Failed', 's-bad'], INTERRUPTED: ['Interrupted', 's-warn'], CANCELLED: ['Cancelled', 's-idle'],
   REVIEWING: ['AI review, risk & tests', 's-run'], MERGED: ['Merged', 's-ok'], MR_CLOSED: ['MR closed', 's-idle'], CHANGES_REQUESTED: ['Changes requested', 's-warn'],
 };
 const STEP_NAMES = ['Ticket', 'Claude fix', 'Commit', 'Xcode build', 'Review & tests', 'Ready'];
 const STEP_OF = { QUEUED: -1, FETCHING: 0, ANALYZING: 1, IMPLEMENTING: 2, VALIDATING: 3, REVIEWING: 4, VALIDATED: 6, PUSHING: 6, MR_DRAFT: 6, CHANGES_REQUESTED: 6, MERGED: 6 };
 const TABS = [
-  ['needs', 'Needs you', (j) => ['NEEDS_INFO', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'CHANGES_REQUESTED'].includes(j.state)],
+  ['needs', 'Needs you', (j) => ['NEEDS_INFO', 'NEEDS_APPROVAL', 'FAILED', 'VALIDATION_FAILED', 'INTERRUPTED', 'CHANGES_REQUESTED'].includes(j.state)],
   ['progress', 'In progress', (j) => j.state === 'QUEUED' || j.running],
   ['ready', 'Awaiting approval', (j) => ['VALIDATED', 'MR_DRAFT'].includes(j.state)],
   ['done', 'Done', (j) => ['MERGED', 'MR_CLOSED', 'CANCELLED'].includes(j.state)],
@@ -251,6 +251,15 @@ function card(j) {
   let body = '';
   if (j.state === 'NEEDS_INFO') {
     body += `<div class="box q"><h3>Claude's question</h3><p>${esc(j.info)}</p></div>`;
+  }
+  if (j.state === 'NEEDS_APPROVAL' && j.approval) {
+    const ap = j.approval;
+    body += `<div class="box q"><h3>${ap.stage === 'plan' ? 'Approve the plan before Claude writes code' : 'Approve the change before it is pushed'}</h3>
+      <ul>${ap.reasons.map((r) => `<li><span class="who">${esc(r.category)}:</span> ${esc(r.text)}</li>`).join('')}</ul>
+      ${ap.summary ? `<h4>${ap.stage === 'plan' ? 'What must be true after the fix' : 'What changed'}</h4><p>${esc(ap.summary)}</p>` : ''}
+      ${ap.plan.length ? `<h4>Plan</h4><ul>${ap.plan.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      ${ap.files.length ? `<h4>${ap.stage === 'plan' ? 'Files it plans to touch' : 'Files changed'}${ap.stat ? ` · ${esc(ap.stat)}` : ''}</h4><ul>${ap.files.map((f) => `<li class="where">${esc(f)}</li>`).join('')}</ul>` : ''}
+      <p class="hint">${ap.stage === 'plan' ? 'Nothing has been changed yet.' : 'The change is only on this Mac: nothing is pushed until you approve. See it under Details → Code change.'}</p></div>`;
   } else if (['FAILED', 'VALIDATION_FAILED', 'INTERRUPTED'].includes(j.state) && j.info) {
     body += `<div class="box e"><h3>What went wrong</h3><p>${esc(j.info)}</p></div>`;
   }
@@ -281,7 +290,14 @@ function card(j) {
     + (j.canBeta ? `<button class="btn primary" data-act="beta" data-id="${j.id}" title="Create the next vX.Y.N-beta1 tag on the merge commit: Jenkins builds a debug IPA and sends it to Firebase testers">Start debug build (beta1)</button>` : '')
     + (j.canRetryPostMerge ? `<button class="btn" data-act="postmerge" data-id="${j.id}" title="Run the failed after-merge steps again">Retry failed steps</button>` : '')
     + (j.canCleanup ? `<button class="btn" data-act="cleanup" data-id="${j.id}" title="Delete this job's copy of the repo and its local bugfix/feature branch (history stays)">Clean up</button>` : '');
-  if (j.canFixReview) {
+  if (j.canApprove) {
+    body += `<textarea data-draft="a${j.id}" placeholder="To reject: tell Claude what to do instead (e.g. don't touch the library, add a wrapper in our code)…" aria-label="Instructions for ${esc(j.key)}">${esc(drafts['a' + j.id] || '')}</textarea>
+      <div class="actions">
+        <button class="btn primary" data-act="approve" data-id="${j.id}">Approve</button>
+        <button class="btn" data-act="reject" data-id="${j.id}">Reject &amp; start over with my instructions</button>
+        ${j.canCancel ? `<button class="btn danger" data-act="cancel" data-id="${j.id}">Cancel</button>` : ''}
+      </div>`;
+  } else if (j.canFixReview) {
     body += `<textarea data-draft="r${j.id}" placeholder="Optional: extra instructions for Claude about the review…" aria-label="Review instructions for ${esc(j.key)}">${esc(drafts['r' + j.id] || '')}</textarea>
       <div class="actions">
         <button class="btn primary" data-act="review" data-id="${j.id}">Fix review comments with Claude</button>
@@ -424,11 +440,18 @@ document.addEventListener('click', async (ev) => {
     body = { text };
   }
   if (act === 'review') body = { text: (drafts['r' + id] || '').trim() };
+  if (act === 'reject') {
+    const text = (drafts['a' + id] || '').trim();
+    if (text.length < 3) { toast('Type what Claude should do instead.'); return; }
+    body = { text };
+  }
+  if (act === 'approve' && !confirm(`Approve job #${id}? ${(jobs.find((x) => x.id === id)?.approval?.stage === 'plan') ? 'Claude will write the code as planned.' : 'The change will be pushed and a Draft MR opened.'}`)) return;
   t.disabled = true;
   try {
     const r = await api(`/api/jobs/${id}/${act}`, body);
     if (act === 'answer') delete drafts[id];
     if (act === 'review') delete drafts['r' + id];
+    if (act === 'reject') delete drafts['a' + id];
     toast(r.message || { answer: 'Posted to Jira and re-queued.', retry: 'Re-queued (fresh start).', rebuild: 'Re-queued: rebuild only.', publish: 'Re-queued: push + Draft MR.', cancel: 'Cancelled.', review: 'Re-queued: Claude will fix the review comments.', postmerge: 'Retried the failed steps.' }[act]);
     lastJson = ''; document.activeElement?.blur(); await refresh();
   } catch (e) { toast('Failed: ' + e.message); t.disabled = false; }

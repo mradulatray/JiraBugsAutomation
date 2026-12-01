@@ -20,6 +20,7 @@ Rules:
 - Work only inside the current repository. You have no shell and no network; read and edit files only.
 - Make the smallest correct fix. Follow the existing code style and the repo's CLAUDE.md/APP_ARCH.md conventions. No refactors, no formatting-only changes, no new dependencies.
 - Never edit: Jenkinsfile, fastlane/, Gemfile*, Podfile*, Pods/, LocalPods/, scripts/, .claude/, CLAUDE.md, .gitignore, *.xcconfig, entitlements, GoogleService-Info*.plist.
+- Never modify third-party/library code (ThirdParty/, third_party/, Frameworks/, LocalPods/, *.framework, *.xcframework, *.bundle, SDKs) and never add or upgrade dependencies, unless the prompt has an "Approved by the developer" section that approves library changes. Work around library behaviour in our own code instead. If the fix truly cannot be done without it, change nothing and report needs_info explaining exactly which library change is needed and why.
 - Do not commit; the automation commits for you.
 - If an investigation/plan is provided, use it as a starting point but verify it against the code; you own the final fix.
 - Past fixes from memory may be stale: reuse an idea only after confirming it applies to the current code.

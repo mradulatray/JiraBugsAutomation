@@ -72,6 +72,9 @@
       "Start [In Dev]"
     ],
     "jiraResolution": "Fixed",
+    "jiraFieldDefaults": {
+      "VR Request": "NA"
+    },
     "workCategory": null,
     "cleanup": true,
     "betaBuild": {
@@ -103,6 +106,28 @@
     },
     "risk": {},
     "security": {}
+  },
+  "approval": {
+    "enabled": true,
+    "libraryPaths": [
+      "(^|/)LocalPods/",
+      "(?i)(^|/)(third_?party|3rdparty|vendors?|external_?librar(y|ies)|libraries|libs)/",
+      "(^|/)Frameworks/",
+      "\\.(xc)?framework/",
+      "\\.bundle/",
+      "(^|/)(Carthage|SourcePackages)/"
+    ],
+    "sensitive": true,
+    "maxFiles": 10,
+    "maxLines": 500,
+    "onRisk": [
+      "HIGH",
+      "CRITICAL"
+    ],
+    "onSecurity": [
+      "fail",
+      "concerns"
+    ]
   },
   "qa": {
     "enabled": true,

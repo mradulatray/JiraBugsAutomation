@@ -30,7 +30,7 @@ export const DEFAULT_FORBIDDEN = [
   /(^|\/)Gemfile(\.lock)?$/,
   /(^|\/)Podfile(\.lock)?$/,
   /(^|\/)Pods\//,
-  /(^|\/)LocalPods\//,
+  // LocalPods/ and other vendored libraries are not blocked here: they need a human approval (agent-runner/approval.js)
   /(^|\/)\.gitlab-ci\.yml$/,
   /(^|\/)\.claude\//,
   /(^|\/)CLAUDE\.md$/,
